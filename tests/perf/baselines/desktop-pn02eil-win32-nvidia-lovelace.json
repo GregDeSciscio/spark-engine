@@ -1,6 +1,6 @@
 {
   "machineId": "desktop-pn02eil-win32-nvidia-lovelace",
-  "recordedAt": "2026-10-31T14:30:15.587Z",
+  "recordedAt": "2026-10-31T17:23:12.355Z",
   "cpu": "AMD Ryzen 7 3700X 8-Core Processor             ",
   "results": {
     "bootstrap-webgpu-high": {
@@ -76,11 +76,11 @@
       "triangles": 312727
     },
     "mission-webgpu-high": {
-      "fps": 61.66495375128469,
-      "frameMs": 16.216666666666665,
-      "cpuMs": 15.155000001192093,
-      "renderMs": 13.456666662295659,
-      "gpuMs": 3.8000639999999994,
+      "fps": 67.15165081141578,
+      "frameMs": 14.891666666666667,
+      "cpuMs": 14.016666666883975,
+      "renderMs": 12.368333333327124,
+      "gpuMs": 3.6843519999999996,
       "drawCalls": 801,
       "triangles": 1726516
     },

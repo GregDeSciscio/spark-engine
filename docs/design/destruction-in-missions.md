@@ -90,16 +90,15 @@ Both are `spark.type = destructible` boxes in brick and concrete, so their chunk
 
 ### What it costs
 
-Measured the afternoon it was built, with another application holding the GPU at 48–78%, so timings are A/B against `main` in the same window and no more than that (tools/benchmarks/README.md).
+Counters measured the afternoon it was built; timings that evening on an idle machine, in alternating runs against `main`, run by run (tools/benchmarks/README.md has the table).
 
-- **Load:** boot to ready 14–17 s against `main`'s 9–15 s. Building the structures and the navmesh is 0.36–0.38 s of it; the rest is the warm-up compiling what destruction draws.
-- **Standing:** 801 draws against 746 in `pnpm perf`'s window, 1,726,516 triangles against 1,702,278. Counted exactly 15 s in, the structures cost 18 draws in the main and shadow passes and the depot's yard 10; the destruction effects' warm-up particles account for the rest in the harness's early window. CPU and GPU time could not be told apart from `main` at that noise; the row's timings wait for an idle machine.
+- **Load:** boot to ready 8.3 s against `main`'s 6.6 s, a first boot with the shader cache cold. Building the structures and the navmesh is 0.36–0.38 s of the 1.8 s; the rest is the warm-up compiling what destruction draws.
+- **Standing:** 801 draws against 746 in `pnpm perf`'s window, 1,726,516 triangles against 1,702,278. Counted exactly 15 s in, the structures cost 18 draws in the main and shadow passes and the depot's yard 10; the destruction effects' warm-up particles account for the rest in the harness's early window. Settled, 12–16 s in, the frame costs 1.6 ms more CPU than `main`'s (13.3 against 12.1 ms), 1.4 of it render submission, and 0.24 ms more GPU. The 27 draws more are 0.4 ms of that submission; hiding the structures' smoke sprites, which re-upload their buffers every frame with no smoke, took 0.6 ms off it (Left open). The perf row: 67 fps, 14.02 ms CPU, 3.68 ms GPU.
 - **Chunks:** 348 of the mission's budget of about 2,000.
 
 ### Left open
 
-- **The perf row's timings.** Re-record them on an idle machine, after an A/B there against `main`.
-- **Idle draws.** Each structure's smoke sprites are drawn with no smoke (8 draws for two structures), and the shared effects' warm-up particles live for seconds after load. Both are the engine's.
+- **Idle cost.** Each structure's smoke sprites are drawn with no smoke (8 draws for two structures), and their instance buffers, sized for four full clouds, are uploaded every frame regardless: about 1 MB a frame for the street. Hiding them takes 0.6 ms off the 1.4 ms of render submission the structures add standing. The shared effects' warm-up particles live for seconds after load. All three are the engine's.
 - **Pickups.** Decision 1 lets missions place more breach charges; the street places none, and there is no pickup yet.
 - **Smoke and the static level.** A cloud floods round its structure's chunks only. The street's static buildings are air to it, so a cloud by a static wall pours into it and through a thin one. Out in the street this matters little; in a room of static walls it would. The engine's smoke wants the level's static boxes as solid too.
 - **The breach wall in the dark.** The gap is unlit, and in play the wall reads only when the prompt comes up. A lamp, or a mark on the brick, would tell a player it can be breached before he is at it.
