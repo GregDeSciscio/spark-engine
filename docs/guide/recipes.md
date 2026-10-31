@@ -79,7 +79,7 @@ Reinforcements are built dormant at load and deployed with a pose, never instant
 
 ## Destruction in a game
 
-`apps/slice` (`pnpm dev:slice`) is the reference: its `src/scene.ts` does each of these, and `tools/probe.mjs` checks them.
+`apps/slice` (`pnpm dev:slice`) is the reference: its `src/scene.ts` does each of these, and `tools/probe.mjs` checks them. The showcase's street does them in a mission (`apps/showcase/src/levels/structures.ts`, `docs/design/destruction-in-missions.md`), with a breach charge, a facade the objective brings down, and smoke that blinds.
 
 1. **Buildings from the level.** In Blender, give each box of a building `spark.type = destructible`, `spark.structure = <name>` and `spark.piece = wall | slab | column` (`tools/level-authoring/yard.py`). Boxes glue where their faces meet, so snap them; give them no `COL_` twin. A box's material name, or `spark.surface`, picks the surface its chunks wear (`brick`, `concrete`, `metal` with the material's colour), as `SurfaceLibrary` names them; anything else gets the structure's own paint. After `LevelLoader.load`, build one structure per name:
 
@@ -92,7 +92,9 @@ Reinforcements are built dormant at load and deployed with a pose, never instant
    ```
 
    Every structure in a physics world shares one strain worker and one debris budget, and the structures of an entity world share one set of effects, so ten buildings cost what the debris costs, not ten times it. The budget follows the quality preset (`debrisBudget`). The shake offset is shared: add one structure's to the camera, not every structure's.
-2. **Explosions that cross buildings.** `Destruction.of(entities, hit.eid)` names the building a ray hit. For a blast, call `explode` on every structure whose `bounds` is within a few radii of the point. A grenade belongs to `Destruction.nearest(entities, point)`.
+
+   If your game filters its raycasts and bodies by layer (sight lines on `'world'`, a capsule that only collides with `'world'`), pass `layer: 'world'` in the options: a structure's chunks are on `'default'` otherwise, and a standing wall is air to all of those.
+2. **Explosions that cross buildings.** `Destruction.of(entities, hit.eid)` names the building a ray hit. For a blast, call `explode` on every structure whose `bounds` is within a few radii of the point. A grenade belongs to `Destruction.nearest(entities, point)`. A crater does not bring a wall down that stands on the ground along its length: it stands round it like an arch, however hard the blast. To demolish one, cut it from its footing (the street's charge ripples small blasts along the foot, `Structures.demolish`).
 3. **Damage.** `Destruction.watchHits(physics, eid, capsuleGrownBySomeCm)` for the player and each bot, then turn every structure's `hit` event (`eid`, `momentum`) into damage. Gas is `Destruction.densityAt(entities, 'gas', head)`. A character controller is kinematic, so a floor that lands on one rests on its head until the game takes it away: treat a heavy hit as lethal, or move the character out.
 4. **Bots.** Build the navmesh tiled, from your static geometry and every structure as it stands, and let structures tell it where they changed:
 
@@ -113,4 +115,4 @@ Read `docs/decisions/ADR-011-destruction-subsystem.md` for the worker (bundling,
 
 `window.__spark.game` in the showcase: `lookAt`, `fire`, `aim`, `move`, `stance`, `hurt`, `anim`, `audio`, `alert`, `objective`, `stats`. `mission.ts` defines them; they are how the repo verifies gameplay without a mouse. Give your own scene a probe object through `exposeForCapture` and `api.game`.
 
-`pnpm probe` is the same surface driven headless as a regression suite: the showcase on a fixed clock and seed, six probes covering the alert ladder, lockdown, checkpoint reload, stealth and objective flow. `tools/probes/README.md` says how to add one.
+`pnpm probe` is the same surface driven headless as a regression suite: the showcase on a fixed clock and seed, twenty probes covering the alert ladder, lockdown, checkpoint reload, stealth, the lanes, objective flow and the street's destruction. `tools/probes/README.md` says how to add one.

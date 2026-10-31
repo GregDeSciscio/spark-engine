@@ -8,7 +8,7 @@ A WebGPU-first browser game engine on Three.js (`three/webgpu`, TSL node materia
 
 - `packages/engine` — `@spark/engine`, the reusable engine. Public API is `packages/engine/src/index.ts` and nothing deeper. No game code lives here.
 - `apps/starter` — the smallest complete app: one scene file. Copy it with `pnpm create-app <name>`.
-- `apps/showcase` — a full demo built with the engine (a night street, a character, hostiles, gunplay, sound). The best worked example of every system.
+- `apps/showcase` — a full demo built with the engine (a night street, a character, hostiles, gunplay, sound, a facade the mission brings down and a wall the player breaches). The best worked example of every system.
 - `apps/benchmark` — the launcher menu plus one demo scene per engine system.
 - `apps/destruction` — the THE FINALS-style destruction sandbox on the engine's `Destruction` subsystem (ADR-011), with its feel, soak, clip and capture tools.
 - `apps/slice` — destruction in something shaped like a game: a Blender-authored yard of destructible buildings, a player, bots on a navmesh that follows the damage, checkpoints, and a probe (`docs/design/destruction-game-readiness.md`).

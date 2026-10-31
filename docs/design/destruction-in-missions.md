@@ -1,6 +1,6 @@
 # Destruction in the Task Unit sequel's missions
 
-Accepted 2026-10-31: Greg took the four recommendations below. The engine's destruction subsystem is ready for a game (`docs/design/destruction-game-readiness.md`), and Greg chose the Task Unit sequel (ADR-005) to be that game. Its mission shape (`docs/design/mission-shape.md`) has no structural destruction: its "demolition" is a bomb-plant objective. This says where destruction fits, and what the first mission to use it should prove.
+Accepted 2026-10-31: Greg took the four recommendations below. The street was built to it the same day (**What was built**, at the end). The engine's destruction subsystem is ready for a game (`docs/design/destruction-game-readiness.md`), and Greg chose the Task Unit sequel (ADR-005) to be that game. Its mission shape (`docs/design/mission-shape.md`) has no structural destruction: its "demolition" is a bomb-plant objective. This says where destruction fits, and what the first mission to use it should prove.
 
 ## The idea
 
@@ -38,7 +38,8 @@ Milestone 10's street mission is the place to prove it, because its objectives a
 ## What the engine still needs
 
 - **Chunks take their building's surfaces: built 2026-10-31.** A box's `spark.surface`, or its Blender material name as the surface library reads it (`brick.facade` is brick), picks what its chunks' painted faces wear: `brick`, `concrete` or `metal` (with the material's colour). The surface is sampled where each face was built, so the courses ride on a falling chunk. Broken faces stay raw concrete. The yard's depot is brick, its tower concrete and its shed painted metal. Each surface is one more draw a pass for its building. Tests: `ChunkFinish.test.ts`.
-- **Sight through smoke** (decision below): perception raycasts ignore smoke today. `Destruction.densityAt` can make smoke block a hostile's sight if that is wanted.
+- **Sight through smoke: built 2026-10-31** in the game, as decision 3 asked (below). The engine needed nothing more than `Destruction.densityAt`.
+- **A structure on the game's own layer: built 2026-10-31.** `DestructionOptions.layer`. The showcase filters its sight lines, rounds, camera and capsules by `'world'`, and a structure's chunks were always on `'default'`: a standing wall was air to all of them. Test: `Destruction.test.ts`.
 
 ## Decisions (Greg, 2026-10-31)
 
@@ -46,3 +47,60 @@ Milestone 10's street mission is the place to prove it, because its objectives a
 2. **Bringing down whole buildings: never in v1?** Never; only designated soft structures.
 3. **Does smoke block hostiles' sight?** Yes, through `densityAt` on their line of sight: smoke becomes a stealth tool, as it is in Task Unit.
 4. **A collapse that kills a hostile: a kill like any other?** Yes, and quiet if nobody sees it fall.
+
+## What was built: the street (2026-10-31)
+
+The first mission to use destruction, on branch `destruction-street`. What follows is what the street does now, and the probes that hold it.
+
+### The level
+
+`tools/level-authoring/street.py` authors two structures, and nothing else in the street comes down.
+
+- **The depot's facade** (`depot`, 300 chunks) closes the street's south end where the end wall stood: brick in six bays and two lifts on a concrete footing under a concrete coping, 24 m wide and 8.3 m tall, its street face at the old wall's line so the plant site is unchanged. Behind it is the depot's yard, walled in static brick with two containers in it, so a facade gone shows a depot and the level stays closed.
+- **The breach wall** (`breach`, 48 chunks) bricks up the gap in the west row by the square, opened to 2.6 m like a passage. It stands on the yard-wall line with no coping or gate, a centimetre short of each facade so no chunk starts pressed into a static collider, and its boxes carry `spark.breach`. Its chunks are cut at 0.45 m, finer than the default 0.8, so a door leaves a frame. Behind it is the alley's north end: a fourth way into the alley, the one the operator makes.
+
+Both are `spark.type = destructible` boxes in brick and concrete, so their chunks wear those surfaces. The landmark facades stay static. Together they are 348 chunks, against the budget of about 2,000.
+
+### The mission
+
+`apps/showcase/src/levels/structures.ts` builds one `Destruction` per structure on the `'world'` layer, and the tiled navmesh round them; `scenes/mission.ts` decides what they do to the mission.
+
+- **The navmesh follows the damage.** It is tiled at load (`Navigation.tiled`, 147 tiles of 6.4 m, built with the structures in under 0.4 s) from the level's box colliders, turned as they are (the fire escape's stair is a tilted box), and from each structure's `navGeometry`. Each structure's `reshape` invalidates its tiles, and one is rebuilt a rendered frame. The pipeline still bakes `street.navmesh.bin`, as it does the yard's, but nothing reads it: the structures have no `COL_` twins, so that mesh walks through a standing wall.
+- **The charge brings the facade down.** When the Plant objective's charge blows, the structure whose face is within 3 m of it takes a crater at its foot and then the cut: a ripple of small blasts along the foot to both ends of the face, a step apart, which cuts it from its footing. The whole facade comes down into its yard in under a second. A crater alone left it standing as an arch, however hard the blast (lessons doc). The checkpoint the objective moves to is pushed 11 m out of the rubble.
+- **The breach charge.** The operator carries the Breacher loadout's two. Facing a breachable wall within 1.6 m of his chest, F held for a second sets one (the prompt says so). It burns three seconds, beeping faster, then cuts a door 1.6 m wide and 2.35 m tall through the wall from its foot and blows a small charge in it for the flash, the dust and the soot. The jambs and the lintel stand. Its blast hurts whoever is within 5 m, either side.
+- **Noise.** A breach is heard 75 m off, a rifle 55, the depot charge 80. Within about a third of that a hostile goes alert; beyond it, he comes to look. A breach tips the sector to alerted on its own, as the depot alarm does, with the hunt sent to a point a metre out of the hole on the side it was set from, so whoever comes from the far side comes through. A collapse is heard by its mass (the heaviest landing each half second: 20 m, plus 12 m a tonne, up to 70), and tips the sector only through the hostiles it alarms.
+- **Smoke** (decision 3). The operator carries two smoke grenades (G): one lands where the view does, up to 18 m off, and floods from the ground there. A hostile's line of sight that passes through more than 1.2 of density·metres of smoke (a little over a metre of the thickest) is blind.
+- **Debris.** Every character's capsule, grown 6 cm, is watched (`watchHits`), the operator's again when his stance changes it. A hit does `momentum / 200` damage. A hostile it kills is a kill like any other: the debrief counts the dead. And it is a quiet one (decision 4): it raises nothing by itself, and only a hostile who saw him go comes to look. One it only hurts goes to look where it came from, instead of going alert as a round would make him.
+- **Rounds** that strike a structure chip its chunk, the operator's and the hostiles' alike: three pop it loose, so cover wears down in a firefight.
+- **Checkpoints.** Each completed objective saves every structure (`save()`, through JSON, as a save file would hold it) and the kit. A reload builds every structure afresh, restores it, and only then lets the old ones go, which keeps their shared effects; the navmesh stays and rebuilds where each one stands. Replaying from the debrief builds them as authored, with a full kit.
+
+### What the probes hold
+
+`pnpm probe` (tools/probes/README.md) runs five more, all passing, and the fifteen it had all still pass.
+
+| Probe | What it holds |
+| --- | --- |
+| `a-breach-opens-a-way-through` | A breach set from the alley side cuts a door and leaves the frame (a door's worth of the 48 chunks gone, over a third still standing). The tiles round it rebuild, and the way from the street into the alley there drops from 43 m (round by the square passage) to under 14. A hostile who was on the street when it blew comes through the door. |
+| `a-breach-raises-the-alert` | With nobody able to see the operator, the breach takes the quiet sector to alerted within two seconds; four or more hostiles come to look and the sector sweeps; the nearest gets to the hole. |
+| `the-charge-brings-the-facade-down` | The Plant objective's charge, held until it blows, brings the facade down: under a fifth of its 300 chunks standing within six seconds. The depot's yard, out of the navmesh's reach before, is reachable over what is left. A hostile held in the yard a metre behind the facade while the fuse runs is killed by it. |
+| `a-checkpoint-keeps-the-structures` | A checkpoint taken with the breach wall holed keeps it holed through a reload; a facade blown after the checkpoint stands again, whole, and stays up; the kit is as it was; the navmesh goes through the door and not into the depot. |
+| `smoke-hides-the-operator` | A hostile two and a half metres from the operator sees him in clear air, does not once a cloud is between them, gains no awareness in three seconds there, and goes alert once it clears. |
+
+`start-to-extraction` now also checks that Enter at the debrief stands the facade up again.
+
+### What it costs
+
+Measured the afternoon it was built, with another application holding the GPU at 48–78%, so timings are A/B against `main` in the same window and no more than that (tools/benchmarks/README.md).
+
+- **Load:** boot to ready 14–17 s against `main`'s 9–15 s. Building the structures and the navmesh is 0.36–0.38 s of it; the rest is the warm-up compiling what destruction draws.
+- **Standing:** 801 draws against 746 in `pnpm perf`'s window, 1,726,516 triangles against 1,702,278. Counted exactly 15 s in, the structures cost 18 draws in the main and shadow passes and the depot's yard 10; the destruction effects' warm-up particles account for the rest in the harness's early window. CPU and GPU time could not be told apart from `main` at that noise; the row's timings wait for an idle machine.
+- **Chunks:** 348 of the mission's budget of about 2,000.
+
+### Left open
+
+- **The perf row's timings.** Re-record them on an idle machine, after an A/B there against `main`.
+- **Idle draws.** Each structure's smoke sprites are drawn with no smoke (8 draws for two structures), and the shared effects' warm-up particles live for seconds after load. Both are the engine's.
+- **Pickups.** Decision 1 lets missions place more breach charges; the street places none, and there is no pickup yet.
+- **Smoke and the static level.** A cloud floods round its structure's chunks only. The street's static buildings are air to it, so a cloud by a static wall pours into it and through a thin one. Out in the street this matters little; in a room of static walls it would. The engine's smoke wants the level's static boxes as solid too.
+- **The breach wall in the dark.** The gap is unlit, and in play the wall reads only when the prompt comes up. A lamp, or a mark on the brick, would tell a player it can be breached before he is at it.
+- **A quiet kill, probed.** The facade probe shows debris killing a hostile, but with `ghost` on, so it cannot also show the sector staying quiet for want of a witness: a ghosted operator makes every alert hostile search at once (tools/probes/README.md). Nothing in the street puts a hostile where a structure falls on him in play, either: the facade falls into its empty yard. A catwalk or a lean-to over a beat would.
