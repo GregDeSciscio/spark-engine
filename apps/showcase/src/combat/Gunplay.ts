@@ -203,7 +203,7 @@ export class Gunplay {
       if (killed) labels.popup(target.eid, 'DOWN', { life: 1.2, color: '#ffd166', size: 14, rise: 1.4 });
       return;
     }
-    impacts.world(this.hitPoint, this.hitNormal, hit.eid);
+    impacts.world(this.hitPoint, this.hitNormal, hit.eid, hit.part, this.direction);
   }
 
   dispose(): void {

@@ -79,6 +79,8 @@ export interface ImpactsDeps extends EffectsDeps {
   /** Level meshes by physics entity, for clipping decals. */
   readonly worldMeshes: ReadonlyMap<Entity, THREE.Mesh>;
   readonly sfx: MissionAudio;
+  /** The level's destructible structures: a round that strikes one chips its chunk (`levels/structures.ts`). */
+  readonly structures?: { damage(eid: Entity, part: number, direction: THREE.Vector3): boolean } | null | undefined;
 }
 
 function impactMaterial(): THREE.MeshStandardNodeMaterial {
@@ -106,9 +108,14 @@ export class Impacts {
     this.sparksEid = spawnEmitter(deps, this.bag, 'sparks', { capacity: 768 });
   }
 
-  /** A bullet struck level geometry at `point` with surface `normal` on entity `eid`. */
-  world(point: THREE.Vector3, normal: THREE.Vector3, eid: Entity): void {
+  /**
+   * A bullet struck level geometry at `point` with surface `normal` on entity
+   * `eid`. `part` and `direction` (the ray's) say which chunk of a destructible
+   * structure it was, if it was one: three pop it loose.
+   */
+  world(point: THREE.Vector3, normal: THREE.Vector3, eid: Entity, part = -1, direction?: THREE.Vector3): void {
     const { random, worldMeshes, vfx, sfx } = this.deps;
+    if (part >= 0 && direction) this.deps.structures?.damage(eid, part, direction);
     const mesh = worldMeshes.get(eid);
     if (mesh) {
       this.decals.spawn({

@@ -3,15 +3,17 @@ import {
   DisposeBag,
   InstancedRenderSync,
   LevelLoader,
-  Navigation,
   SurfaceLibrary,
   createHeightFog,
   type AssetManager,
+  type DestructionDeps,
+  type DestructionSounds,
   type Entity,
   type EntityWorld,
   type LevelEntityDescriptor,
   type LightingSystem,
   type Logger,
+  type Navigation,
   type PhysicsWorld,
   type QualitySettings,
   type RenderSync,
@@ -19,6 +21,7 @@ import {
 import type { MantleZone } from '../actors/mantle';
 import type { ObjectiveDef, ObjectiveKind } from '../mission/Objectives';
 import type { ReinforcementPoint, ReinforcementWave } from '../mission/Alert';
+import { Structures, boxGeometry, type NavBox, type StructureHooks } from './structures';
 
 /**
  * What the mission scene needs from a level, however it was made: the
@@ -44,8 +47,13 @@ export interface MissionLevel {
   /** Where the sector sends hostiles in from once it is alerted (`mission/Alert.ts`). */
   readonly reinforcements: readonly ReinforcementPoint[];
   readonly objectives: readonly ObjectiveDef[];
-  /** Baked offline for authored levels, at load for the blockout (ADR-009). */
+  /**
+   * Baked at load for the blockout (ADR-009). The street's is tiled round its
+   * structures and rebuilt where they change (`structures.navigation`).
+   */
   readonly navigation: Navigation;
+  /** The level's destructible structures (`spark.type=destructible`), or null for a level with none. */
+  readonly structures: Structures | null;
   /** Authored particle sources: steam vents and the like (`spark.type=vfx`). */
   readonly vfx: readonly VfxSpot[];
   /** Low obstacles the operator vaults (`spark.type=mantle`). Hostiles walk round them. */
@@ -63,6 +71,13 @@ export interface MissionLevel {
  * so the fog volume fills the lane as well as the road.
  */
 export const STREET_BOUNDS = { min: new THREE.Vector3(-24.5, 0, -76), max: new THREE.Vector3(14, 12, 46) };
+
+/**
+ * What the street's navmesh covers: the street, the alley, the catwalk and the
+ * depot's yard behind its facade, walkable once the facade is down. Tiles are
+ * 6.4 m, so it is 7 by 21 of them.
+ */
+const STREET_NAV_BOUNDS = { min: { x: -25, y: -1, z: -84 }, max: { x: 14.5, y: 9, z: 46 } };
 
 export interface VfxSpot {
   readonly preset: 'steam' | 'smoke' | 'embers';
@@ -163,7 +178,7 @@ const OBJECTIVE_KINDS: readonly ObjectiveKind[] = ['reach', 'plant', 'eliminate'
 
 const PROP_URLS: Readonly<Record<string, string>> = Object.fromEntries(PROP_KIT.map((id) => [id, `/models/${id}.glb`]));
 
-export interface StreetLevelDeps {
+export interface StreetLevelDeps extends DestructionDeps {
   readonly entities: EntityWorld;
   readonly physics: PhysicsWorld;
   readonly lighting: LightingSystem;
@@ -171,6 +186,10 @@ export interface StreetLevelDeps {
   readonly renderSync: RenderSync;
   readonly scene: THREE.Scene;
   readonly logger: Logger;
+  /** The takes the structures play (`audio/destruction.ts`). */
+  readonly sounds?: DestructionSounds | undefined;
+  /** What the structures tell the mission: debris hitting a character, debris landing hard. */
+  readonly hooks: StructureHooks;
 }
 
 function num(v: unknown, fallback: number): number {
@@ -186,8 +205,11 @@ function str(v: unknown, fallback: string): string {
  * engine's level loader (ADR-008). The loader turns COL_ nodes, spawns and
  * lights into entities; the gameplay-only types (objective, patrol, target,
  * reinforce, vfx) come back as `unknown` descriptors and are read here, the
- * one place the showcase interprets its own extras. The navmesh was baked by
- * the asset pipeline and sits beside the GLB.
+ * one place the showcase interprets its own extras. Its destructible boxes
+ * become `Structures`, and the navmesh is tiled at load from the COL_ boxes
+ * and the structures, so it can follow the damage. The one the asset pipeline
+ * bakes beside the GLB knows nothing of the structures (they have no COL_
+ * twins), so it is not read.
  */
 export async function loadStreetLevel(deps: StreetLevelDeps, url = '/levels/street.glb'): Promise<MissionLevel> {
   const { entities, physics, assets, renderSync, scene, logger, lighting } = deps;
@@ -202,17 +224,8 @@ export async function loadStreetLevel(deps: StreetLevelDeps, url = '/levels/stre
   const instanced = new InstancedRenderSync(entities);
   bag.add(entities.addSystem(instanced));
 
-  const navUrl = url.replace(/\.glb$/i, '.navmesh.bin');
-  const [level, navBytes] = await Promise.all([
-    new LevelLoader({ entities, assets, renderSync, scene, physics, lighting, props: PROP_URLS, teams: ['player'], castShadow: true, receiveShadow: true, instanced, instanceThreshold: 2, shadowMinRadius: 0.35 }).load(url),
-    fetch(navUrl).then(async (r) => {
-      if (!r.ok) throw new Error(`${navUrl}: ${r.status}`);
-      return new Uint8Array(await r.arrayBuffer());
-    }),
-  ]);
+  const level = await new LevelLoader({ entities, assets, renderSync, scene, physics, lighting, props: PROP_URLS, teams: ['player'], castShadow: true, receiveShadow: true, instanced, instanceThreshold: 2, shadowMinRadius: 0.35 }).load(url);
   bag.add(level);
-  const navigation = Navigation.fromBytes(navBytes);
-  bag.add(navigation);
 
   // The level's material names are surface names; swap in the procedural wet-city surfaces.
   const surfaces = new SurfaceLibrary();
@@ -232,8 +245,17 @@ export async function loadStreetLevel(deps: StreetLevelDeps, url = '/levels/stre
   let spawnYaw = 0;
   const positionOf = (d: LevelEntityDescriptor): THREE.Vector3 => new THREE.Vector3(d.node.position[0], d.node.position[1], d.node.position[2]);
 
+  const navBoxes: NavBox[] = [];
+  const breachable = new Set<string>();
+
   for (const d of level.descriptors) {
+    if (d.kind === 'destructible') {
+      if (d.node.spark.breach === true) breachable.add(d.structure);
+      continue;
+    }
     if (d.kind === 'collider') {
+      if (d.shape === 'box') navBoxes.push({ position: d.node.position, quaternion: d.node.quaternion, halfExtents: d.halfExtents });
+      else logger.warn(`street: ${d.node.path} is a trimesh collider, which the tiled navmesh does not take`);
       const eid = level.colliders[colliderIndex++];
       const twin = eid !== undefined ? level.renderTwin(eid) : null;
       if (eid !== undefined && twin) meshes.set(eid, twin);
@@ -332,9 +354,16 @@ export async function loadStreetLevel(deps: StreetLevelDeps, url = '/levels/stre
   targets.sort((a, b) => a.index - b.index);
   reinforcements.sort((a, b) => a.order - b.order);
 
+  const builtAt = performance.now();
+  const structures = new Structures(deps, { boxes: level.destructibles, breachable, geometry: boxGeometry(navBoxes), navBounds: STREET_NAV_BOUNDS, sounds: deps.sounds, hooks: deps.hooks });
+  bag.add(structures);
+  const navigation = structures.navigation;
   const stats = navigation.stats();
   logger.info(
-    `street: ${level.entities.length} entities, ${level.colliders.length} colliders (${meshes.size} with render twins), ${level.lights.length} lights, ${level.props.length} props, ${surfaced} surfaced meshes, ${vfx.length} vfx spots, ${objectives.length} objectives, ${patrols.length} patrols, ${reinforcements.length} ingress points, ${mantles.length} mantle zones, navmesh ${stats.polys} polys`,
+    `street: ${level.entities.length} entities, ${level.colliders.length} colliders (${meshes.size} with render twins), ${level.lights.length} lights, ${level.props.length} props, ${surfaced} surfaced meshes, ${vfx.length} vfx spots, ${objectives.length} objectives, ${patrols.length} patrols, ${reinforcements.length} ingress points, ${mantles.length} mantle zones, structures ${structures
+      .stats()
+      .map((s) => `${s.name} (${s.chunks} chunks)`)
+      .join(', ')}, navmesh ${stats.tiles} tiles ${stats.polys} polys in ${(performance.now() - builtAt).toFixed(0)} ms with the structures`,
   );
 
   return {
@@ -346,6 +375,7 @@ export async function loadStreetLevel(deps: StreetLevelDeps, url = '/levels/stre
     reinforcements: reinforcements.map(({ order: _order, ...r }) => r),
     objectives: objectives.map(({ order: _order, ...o }) => o),
     navigation,
+    structures,
     vfx,
     mantles,
     lights,

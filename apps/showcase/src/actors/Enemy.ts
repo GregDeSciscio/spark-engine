@@ -94,6 +94,12 @@ export interface EnemyDeps extends EffectsDeps {
   readonly sfx: MissionAudio;
   readonly ragdolls: RagdollWorld;
   readonly gore: Gore;
+  /**
+   * Whether smoke hides `target` from an eye at `eye`: the structures' clouds
+   * along the line (`levels/structures.ts`). A wall blocks sight through the
+   * physics ray; this is the part of the air that does.
+   */
+  readonly obscured?: ((eye: THREE.Vector3, target: THREE.Vector3) => boolean) | undefined;
 }
 
 /** Same gun as the player, throttled: slower cadence, lighter hits, so a fair fight lasts more than a second. */
@@ -296,6 +302,10 @@ export class Enemy implements Damageable {
   private readonly tmpA = new THREE.Vector3();
   private readonly tmpB = new THREE.Vector3();
   private readonly huntPoint = new THREE.Vector3();
+  /** `sees` runs outside his own step (a collapse kill asks who saw it), so it has scratch of its own. */
+  private readonly lookFeet = new THREE.Vector3();
+  private readonly lookEye = new THREE.Vector3();
+  private readonly lookDir = new THREE.Vector3();
   /** A job from the sector: an armed charge to pull. Null when there is none. */
   private work: THREE.Vector3 | null = null;
   private atWork = false;
@@ -443,12 +453,31 @@ export class Enemy implements Damageable {
 
   hit(zone: HitZone, damage: number, now: number, impact?: Impact): boolean {
     if (this.dead) return false;
+    // Being shot is the loudest possible tell.
+    this.becomeAlert(now);
+    void zone;
+    return this.wound(damage, now, impact);
+  }
+
+  /**
+   * Debris came down on him (a structure's `hit`). It hurts like a round and can
+   * kill, but nobody shot him: he does not know where the operator is, so he
+   * goes to look where it came from instead of going alert. A kill this way is
+   * as quiet as the collapse that made it (docs/design/destruction-in-missions.md).
+   */
+  struck(damage: number, now: number, impact: Impact): boolean {
+    if (this.dead || this.dormant) return false;
+    if (this.wound(damage, now, impact)) return true;
+    this.warn(impact.point, now);
+    return false;
+  }
+
+  /** Damage taken, however it came: the label, the tint, a flinch, or the ragdoll. Returns whether it killed. */
+  private wound(damage: number, now: number, impact: Impact | undefined): boolean {
     const { animation, labels } = this.deps;
     this.health = Math.max(0, this.health - damage);
     labels.setValue(this.eid, this.health / this.maxHealth);
     this.applyTint();
-    // Being shot is the loudest possible tell.
-    this.becomeAlert(now);
     if (this.health === 0) {
       this.dead = true;
       this.controller.detach(this.eid);
@@ -460,7 +489,6 @@ export class Enemy implements Damageable {
     }
     animation.setTrigger(this.eid, 'hit');
     this.deps.sfx.bark(this.eid, 'hit');
-    void zone;
     return false;
   }
 
@@ -490,6 +518,34 @@ export class Enemy implements Damageable {
     if (this.dead || this.dormant || this.state === 'alert') return;
     this.awareness = Math.max(this.awareness, AWARENESS.suspiciousAt + 0.3);
     this.investigate(position, now);
+  }
+
+  /**
+   * Whether he can see `point` (a body's chest, say) from where he stands: in
+   * sight range, in his cone or close, and neither the level nor smoke in the way.
+   */
+  sees(point: THREE.Vector3): boolean {
+    if (this.dead || this.dormant) return false;
+    this.feet(this.lookFeet);
+    const distance = Math.hypot(point.x - this.lookFeet.x, point.z - this.lookFeet.z);
+    if (distance > AWARENESS.sightRange) return false;
+    this.lookDir.set(Math.sin(this.facing), 0, Math.cos(this.facing));
+    if (distance > AWARENESS.closeRange && !inViewCone(this.lookDir, this.lookFeet, point, THREE.MathUtils.degToRad(AWARENESS.fovDeg))) return false;
+    this.lookEye.copy(this.lookFeet);
+    this.lookEye.y += EYE_HEIGHT;
+    return lineOfSight(this.deps.physics, this.lookEye, point, 'world', this.eid) && !(this.deps.obscured?.(this.lookEye, point) ?? false);
+  }
+
+  /** Put him at `feet` at once, his path dropped: a probe's seam, never the game's. */
+  place(feet: THREE.Vector3): void {
+    if (this.dead || this.dormant) return;
+    const t = this.deps.entities.store(Transform);
+    t.x[this.eid] = feet.x;
+    t.y[this.eid] = feet.y + OPERATOR.height / 2;
+    t.z[this.eid] = feet.z;
+    this.deps.physics.setPose(this.eid, { x: feet.x, y: feet.y + OPERATOR.height / 2, z: feet.z });
+    this.velocity.set(0, 0, 0);
+    this.nav.clear();
   }
 
   /**
@@ -813,7 +869,8 @@ export class Enemy implements Damageable {
     this.eye.y += EYE_HEIGHT;
     this.tmpA.copy(this.playerFeet);
     this.tmpA.y += Math.min(CHEST_HEIGHT, player.colliderHeight * 0.65);
-    const visible = lineOfSight(this.deps.physics, this.eye, this.tmpA, 'world', this.eid);
+    // Smoke is a wall to the eye too (docs/design/destruction-in-missions.md): sampled only along a line that is otherwise clear.
+    const visible = lineOfSight(this.deps.physics, this.eye, this.tmpA, 'world', this.eid) && !(this.deps.obscured?.(this.eye, this.tmpA) ?? false);
     return { visible, distance, inCone, stance: player.stance, speed: player.speed, lit: player.lit };
   }
 
@@ -1057,7 +1114,7 @@ export class Enemy implements Damageable {
       } else {
         this.tmpA.set(hit.point.x, hit.point.y, hit.point.z);
         this.tmpB.set(hit.normal.x, hit.normal.y, hit.normal.z);
-        impacts.world(this.tmpA, this.tmpB, hit.eid);
+        impacts.world(this.tmpA, this.tmpB, hit.eid, hit.part, this.shotDir);
       }
     }
     void sample;

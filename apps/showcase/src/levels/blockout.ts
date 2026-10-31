@@ -250,6 +250,8 @@ export function buildBlockout(scene: THREE.Scene, entities: EntityWorld, physics
     reinforcements,
     objectives,
     navigation,
+    // The blockout is grey boxes and nothing more: no structure comes down in it.
+    structures: null,
     vfx: [],
     mantles,
     lights: neonLights,

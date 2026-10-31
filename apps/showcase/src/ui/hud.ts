@@ -60,6 +60,8 @@ export interface OperatorHud {
   /** A round landed: flash the hit marker. */
   hit(): void;
   setAmmo(ammo: number, reserve: number, reloading: boolean, reloadProgress: number): void;
+  /** What else the operator carries, under the rounds: breach charges and smoke grenades. Hidden until first set. */
+  setGear(breach: number, smoke: number): void;
   /** 0..1 health and 0..1 vignette strength. */
   setHealth(health: number, hurt: number): void;
   /** 0..1 how lit the operator is: the stealth meter. */
@@ -179,6 +181,7 @@ const STYLE = `
 .hx-ammo[data-reloading="1"] .hx-reload circle { opacity: 1; }
 .hx-ammo-digits { font: 600 30px/1 var(--hx-mono); font-variant-numeric: tabular-nums; letter-spacing: 0.02em; }
 .hx-ammo-reserve { font: 12px/1 var(--hx-mono); color: var(--hx-dim); margin-left: 6px; }
+.hx-ammo-gear { display: block; margin-top: 5px; font: 11px/1 var(--hx-mono); color: var(--hx-dim); letter-spacing: 0.04em; }
 .hx-ammo[data-empty="1"] .hx-ammo-digits { color: var(--hx-red); animation: hx-pulse 0.8s ease-in-out infinite; }
 
 .hx-alert { left: 50%; top: 16px; transform: translateX(-50%); width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50%; border: 1px solid var(--hx-line); background: var(--hx-glass); backdrop-filter: blur(10px); transition: color 200ms, border-color 200ms, box-shadow 200ms; }
@@ -290,10 +293,12 @@ export function createOperatorHud(ui: UIHost): OperatorHud {
   const ammo = el(
     'hx-ammo hx-panel',
     `<div class="hx-ammo-mag">${icon('mag', 20)}<svg class="hx-reload" viewBox="0 0 40 40"><circle cx="20" cy="20" r="18"/></svg></div>` +
-      `<div><span class="hx-ammo-digits">30</span><span class="hx-ammo-reserve">/ 120</span></div>`,
+      `<div><span class="hx-ammo-digits">30</span><span class="hx-ammo-reserve">/ 120</span><span class="hx-ammo-gear" hidden></span></div>`,
   );
   const ammoDigits = ammo.querySelector('.hx-ammo-digits') as HTMLElement;
   const ammoReserve = ammo.querySelector('.hx-ammo-reserve') as HTMLElement;
+  const ammoGear = ammo.querySelector('.hx-ammo-gear') as HTMLElement;
+  let lastGear = '';
   const reloadArc = ammo.querySelector('.hx-reload circle') as SVGCircleElement;
 
   const alert = el('hx-alert', icon('eyeOff', 18));
@@ -447,6 +452,13 @@ export function createOperatorHud(ui: UIHost): OperatorHud {
         ammo.dataset['reloading'] = reloading ? '1' : '0';
       }
       if (reloading) reloadArc.style.strokeDashoffset = String(113 * (1 - reloadProgress));
+    },
+    setGear(breach, smoke) {
+      const text = `breach ${breach} · smoke ${smoke}`;
+      if (text === lastGear) return;
+      lastGear = text;
+      ammoGear.hidden = false;
+      ammoGear.textContent = text;
     },
     setHealth(value, hurt) {
       healthFill.style.transform = `scaleX(${Math.max(0, Math.min(1, value)).toFixed(3)})`;
