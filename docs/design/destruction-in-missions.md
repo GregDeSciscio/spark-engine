@@ -57,9 +57,10 @@ The first mission to use destruction, on branch `destruction-street`. What follo
 `tools/level-authoring/street.py` authors two structures, and nothing else in the street comes down.
 
 - **The depot's facade** (`depot`, 300 chunks) closes the street's south end where the end wall stood: brick in six bays and two lifts on a concrete footing under a concrete coping, 24 m wide and 8.3 m tall, its street face at the old wall's line so the plant site is unchanged. Behind it is the depot's yard, walled in static brick with two containers in it, so a facade gone shows a depot and the level stays closed.
-- **The breach wall** (`breach`, 48 chunks) bricks up the gap in the west row by the square, opened to 2.6 m like a passage. It stands on the yard-wall line with no coping or gate, a centimetre short of each facade so no chunk starts pressed into a static collider, and its boxes carry `spark.breach`. Its chunks are cut at 0.45 m, finer than the default 0.8, so a door leaves a frame. Behind it is the alley's north end: a fourth way into the alley, the one the operator makes.
+- **The breach wall** (`breach`, 48 chunks) blocks up the gap in the west row by the square, opened to 2.6 m like a passage. It stands on the yard-wall line with no coping or gate, a centimetre short of each facade so no chunk starts pressed into a static collider, and its boxes carry `spark.breach`. Its chunks are cut at 0.45 m, finer than the default 0.8, so a door leaves a frame. Behind it is the alley's north end: a fourth way into the alley, the one the operator makes.
+- **The breach wall reads in the dark.** Bricked like its neighbours and unlit, it was a black recess that read only when the prompt came up at arm's length. It is concrete block now, grey in a row of dark brick, under a caged work lamp on a bracket off the side wall of the building that stands further out (a 6-intensity point light, range 5 m, 0.7 m in front of its face). From up the road it is a lit grey patch in a dark gap. The lamp is a lamp like the street's: at the wall the visibility meter reads 0.61 against 0.15 before, inside the west sidewalk's spread (median 0.44, kerb lamps 0.7–0.86), so setting a charge from the street is done in the light. The standing wall shades the passage behind it, where a bulb over its alley face lights nobody, like the alley's door lamps: on that side the meter still reads 0.06.
 
-Both are `spark.type = destructible` boxes in brick and concrete, so their chunks wear those surfaces. The landmark facades stay static. Together they are 348 chunks, against the budget of about 2,000.
+The facade is brick on concrete and the breach wall concrete block, `spark.type = destructible` boxes whose chunks wear those surfaces. The landmark facades stay static. Together they are 348 chunks, against the budget of about 2,000.
 
 ### The mission
 
@@ -76,7 +77,7 @@ Both are `spark.type = destructible` boxes in brick and concrete, so their chunk
 
 ### What the probes hold
 
-`pnpm probe` (tools/probes/README.md) runs five more, all passing, and the fifteen it had all still pass.
+`pnpm probe` (tools/probes/README.md) runs six more, all passing, and the fifteen it had all still pass.
 
 | Probe | What it holds |
 | --- | --- |
@@ -85,6 +86,7 @@ Both are `spark.type = destructible` boxes in brick and concrete, so their chunk
 | `the-charge-brings-the-facade-down` | The Plant objective's charge, held until it blows, brings the facade down: under a fifth of its 300 chunks standing within six seconds. The depot's yard, out of the navmesh's reach before, is reachable over what is left. A hostile held in the yard a metre behind the facade while the fuse runs is killed by it. |
 | `a-checkpoint-keeps-the-structures` | A checkpoint taken with the breach wall holed keeps it holed through a reload; a facade blown after the checkpoint stands again, whole, and stays up; the kit is as it was; the navmesh goes through the door and not into the depot. |
 | `smoke-hides-the-operator` | A hostile two and a half metres from the operator sees him in clear air, does not once a cloud is between them, gains no awareness in three seconds there, and goes alert once it clears. |
+| `the-breach-wall-reads-in-the-dark` | The work lamp lights the breach wall's street face: where a charge is set from the street the operator reads 0.5 or more on the visibility meter, and on the alley side of the standing wall 0.15 or less. |
 
 `start-to-extraction` now also checks that Enter at the debrief stands the facade up again.
 
@@ -93,7 +95,7 @@ Both are `spark.type = destructible` boxes in brick and concrete, so their chunk
 Counters measured the afternoon it was built; timings that evening on an idle machine, in alternating runs against `main`, run by run (tools/benchmarks/README.md has the table).
 
 - **Load:** boot to ready 8.3 s against `main`'s 6.6 s, a first boot with the shader cache cold. Building the structures and the navmesh is 0.36–0.38 s of the 1.8 s; the rest is the warm-up compiling what destruction draws.
-- **Standing:** 801 draws against 746 in `pnpm perf`'s window, 1,726,516 triangles against 1,702,278. Counted exactly 15 s in, the structures cost 18 draws in the main and shadow passes and the depot's yard 10; the destruction effects' warm-up particles account for the rest in the harness's early window. Settled, 12–16 s in, the frame costs 1.6 ms more CPU than `main`'s (13.3 against 12.1 ms), 1.4 of it render submission, and 0.24 ms more GPU. The 27 draws more are 0.4 ms of that submission. The structures' parked smoke sprites uploaded their whole buffers every frame with no smoke, about 0.36 ms more; the engine now uploads only what changed and stops drawing a parked sprite once it has been drawn, which also takes 4 draws out (797 in `pnpm perf`'s window). The perf row: 67 fps, 14.02 ms CPU, 3.68 ms GPU, recorded before that fix.
+- **Standing:** 801 draws against 746 in `pnpm perf`'s window, 1,726,516 triangles against 1,702,278. Counted exactly 15 s in, the structures cost 18 draws in the main and shadow passes and the depot's yard 10; the destruction effects' warm-up particles account for the rest in the harness's early window. Settled, 12–16 s in, the frame costs 1.6 ms more CPU than `main`'s (13.3 against 12.1 ms), 1.4 of it render submission, and 0.24 ms more GPU. The 27 draws more are 0.4 ms of that submission. The structures' parked smoke sprites uploaded their whole buffers every frame with no smoke, about 0.36 ms more; the engine now uploads only what changed and stops drawing a parked sprite once it has been drawn, which also takes 4 draws out (797 in `pnpm perf`'s window). The breach wall's lamp, cage and brackets ride in the street's existing dressing meshes: 264 triangles more (1,726,772), no draws. The perf row: 67 fps, 14.02 ms CPU, 3.68 ms GPU, recorded before both.
 - **Chunks:** 348 of the mission's budget of about 2,000.
 
 ### Left open
@@ -101,5 +103,4 @@ Counters measured the afternoon it was built; timings that evening on an idle ma
 - **Idle cost.** The smoke's share is fixed (above). The shared effects' warm-up particles still live for seconds after load, and about half of the 1.4 ms of render submission the structures add standing is still unaccounted for. Both are the engine's.
 - **Pickups.** Decision 1 lets missions place more breach charges; the street places none, and there is no pickup yet.
 - **Smoke and the static level.** A cloud floods round its structure's chunks only. The street's static buildings are air to it, so a cloud by a static wall pours into it and through a thin one. Out in the street this matters little; in a room of static walls it would. The engine's smoke wants the level's static boxes as solid too.
-- **The breach wall in the dark.** The gap is unlit, and in play the wall reads only when the prompt comes up. A lamp, or a mark on the brick, would tell a player it can be breached before he is at it.
 - **A quiet kill, probed.** The facade probe shows debris killing a hostile, but with `ghost` on, so it cannot also show the sector staying quiet for want of a witness: a ghosted operator makes every alert hostile search at once (tools/probes/README.md). Nothing in the street puts a hostile where a structure falls on him in play, either: the facade falls into its empty yard. A catwalk or a lean-to over a beat would.

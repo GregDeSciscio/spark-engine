@@ -658,12 +658,29 @@ def build(level: Level):
     level.collider('vault_wall', -yard_x, 0.55, vz, 0.15, 0.55, vhz)
     ledges.box(-yard_x, 1.12, vz, 0.2, 0.03, vhz)
     level.mantle('vault_wall', -yard_x, 0, vz, 0.15, (v1 - v0) / 2, 1.1)
-    # The breach gap: a yard wall's height and line, bricked up across the gap from
+    # The breach gap: a yard wall's height and line, blocked up across the gap from
     # building to building (a centimetre short at each end, so no chunk starts out
-    # pressed into a facade's collider), with no coping or gate: newer brick, the
+    # pressed into a facade's collider), with no coping or gate: newer block, the
     # one a breach charge can open into the alley's north end.
     b0, b1 = breach_gap
-    level.destructible('breach', 'wall', -yard_x, 1.8, (b0 + b1) / 2, 0.2, 1.8, (b1 - b0) / 2 - 0.01, facade, cell=BREACH_CELL, breach=True)
+    level.destructible('breach', 'wall', -yard_x, 1.8, (b0 + b1) / 2, 0.2, 1.8, (b1 - b0) / 2 - 0.01, ledge, cell=BREACH_CELL, breach=True)
+    # It has to read in the dark before the operator is at it (the prompt only comes
+    # up at arm's length): grey block in a row of dark brick, and a caged work lamp on
+    # a bracket off the side wall of whichever building stands further out, lighting
+    # its street face. The lamp lights whoever sets a charge from the street; the
+    # standing wall shades the passage behind it, where a bulb over the wall's alley
+    # face lights nobody (like the alley's door lamps), so that approach stays dark.
+    jambs = [(fx, z0, z1) for s, fx, z0, z1, _ in building_faces if s < 0 and (abs(z1 - b0) < 1e-6 or abs(z0 - b1) < 1e-6)]
+    jamb_x, jz0, jz1 = max(jambs)
+    jamb_z = jz1 if abs(jz1 - b0) < 1e-6 else jz0
+    into = 1 if jamb_z == b0 else -1
+    for name, lx, lit in (('breach_lamp', min(-yard_x + 0.9, jamb_x - 0.15), True), ('breach_bulb', -yard_x - 0.9, False)):
+        lz = jamb_z + into * 0.8
+        pipes.segment((lx, 3.1, jamb_z), (lx, 3.2, lz - into * 0.05), 0.03)
+        roofs.box(lx, 3.17, lz, 0.17, 0.07, 0.13)
+        lamp_glow.box(lx, 3.07, lz, 0.1, 0.035, 0.07)
+        if lit:
+            level.empty(name, lx, 2.95, lz, {'type': 'light', 'color': '#ffe0a0', 'intensity': 6.0, 'range': 5.0}, display='SPHERE', size=0.25)
 
     # ---- the alley: a service lane behind the west row ---------------------------
     # Dark by construction (the far blocks shade its floor from the moon and it has

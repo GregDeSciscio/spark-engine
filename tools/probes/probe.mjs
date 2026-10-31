@@ -698,7 +698,7 @@ const PROBES = [
   },
   {
     name: 'a-breach-opens-a-way-through',
-    describe: 'a breach charge on the bricked-up gap by the square cuts a door, the navmesh opens through it, and hostiles come through',
+    describe: 'a breach charge on the blocked-up gap by the square cuts a door, the navmesh opens through it, and hostiles come through',
     async run(p) {
       // Unseen and unhurt: this is about the hole and who uses it, not a firefight.
       await p.call('invulnerable', true);
@@ -877,6 +877,29 @@ const PROBES = [
         await p.call('placeHostile', name, ...at);
         return p.stats();
       }, (s) => s.enemies.find((x) => x.name === name)?.state === 'alert');
+    },
+  },
+  {
+    name: 'the-breach-wall-reads-in-the-dark',
+    describe: "a work lamp lights the breach wall's street face, so it reads before the operator is at it; behind it, the alley side stays dark",
+    async run(p) {
+      await p.call('invulnerable', true);
+      await p.call('ghost', true);
+      await p.call('teleport', -6, 5);
+      await p.call('lookAt', -12.6, 1.6, GAP_Z);
+      await p.run(0.5);
+      await p.shot('breach-wall-from-the-street');
+      // Where a charge is set from, either side. The lamp is a lamp like the street's: whoever
+      // sets a charge under it is seen as he would be under one. The standing wall shades the
+      // passage behind it, so the approach from the alley stays the quiet one.
+      await p.call('teleport', -12.2, GAP_Z);
+      await p.run(0.5);
+      const street = (await p.stats()).lit;
+      p.expect(street >= 0.5, `at the wall on the street side he stands in the lamp's light (lit ${street.toFixed(2)})`);
+      await p.call('teleport', -14.6, GAP_Z);
+      await p.run(0.5);
+      const alley = (await p.stats()).lit;
+      p.expect(alley <= 0.15, `on the alley side of it he is in the dark (lit ${alley.toFixed(2)})`);
     },
   },
 ];
