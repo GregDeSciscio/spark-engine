@@ -3,7 +3,7 @@ import { DisposeBag, type AudioSystem, type Entity, type PhysicsWorld, type Rand
 import type { Operator } from '../actors/Operator';
 import type { MissionAudio } from '../audio/MissionAudio';
 import type { Damageable } from './Damageable';
-import { MuzzleFlash, type EffectsDeps, type Impacts } from './effects';
+import { FLASH_OVER_THE_SHOULDER, MuzzleFlash, type EffectsDeps, type Impacts } from './effects';
 import type { Gore } from './gore';
 import { Weapon } from './Weapon';
 import { ZONE_MULTIPLIER, applySpread, damageAt, hitZoneAt, type WeaponDefinition } from './weapons';
@@ -82,7 +82,8 @@ export class Gunplay {
     this.weapon = new Weapon(def);
     this.muzzle = muzzle;
     for (const t of deps.targets) this.targetByEntity.set(t.eid, t);
-    this.flash = new MuzzleFlash(deps, def.muzzle.flashColor, def.muzzle.flashIntensity);
+    // The operator's gun: its flash is seen from the shoulder camera, a metre behind it.
+    this.flash = new MuzzleFlash(deps, def.muzzle.flashColor, def.muzzle.flashIntensity, FLASH_OVER_THE_SHOULDER);
     this.bag.add(this.flash);
   }
 

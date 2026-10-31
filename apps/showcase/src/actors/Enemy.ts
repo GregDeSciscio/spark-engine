@@ -28,7 +28,7 @@ import { Weapon } from '../combat/Weapon';
 import { RIFLE_BASELINE, applySpread, damageAt, hitZoneAt, type HitZone, type WeaponDefinition } from '../combat/weapons';
 import { RifleProp } from './RifleProp';
 import type { MissionAudio } from '../audio/MissionAudio';
-import { AIM_PITCH_RANGE, BONES, CHARACTER_RAGDOLL, LOCOMOTION, UPPER_BODY_MASK, findBone, tintCharacter } from './rig';
+import { AIM_PITCH_RANGE, BONES, CHARACTER_RAGDOLL, LOCOMOTION, UPPER_BODY_MASK, findBone, setRim, tintCharacter } from './rig';
 import { OPERATOR, type Stance } from './Operator';
 
 /**
@@ -147,12 +147,23 @@ const WORK_REACH = 0.9;
 
 /** Impulse (kg·m/s) a killing round puts into the nearest ragdoll part: a real shove on a 20 kg chest, capped by the engine on light limbs. */
 const KILL_IMPULSE = 90;
-const BASE_TINT = 0x3a1f2a;
+/**
+ * A hostile at night. At 0x3a1f2a with trim glowing 0.2, he was a dark shape on a
+ * dark street that a player could barely make out at 15 m: about 4% of the light
+ * that reached him came back, against the range dummies' 55%. Now his coat is a
+ * lighter maroon, his trim a red that glows, and a thin rim in the same red traces
+ * his outline where his surface turns from the eye, so his shape reads even in
+ * the alley's dark (`tintCharacter`).
+ */
+const BASE_TINT = 0x6e3c48;
 const BLOOD_TINT = 0x2a0408;
-const ACCENT_TINT = 0x6e1624;
+const ACCENT_TINT = 0xd8283a;
+const ACCENT_GLOW = 0.9;
+const RIM_STRENGTH = 0.5;
 /** The target: a pale coat with gold trim that glows a little, so he can be picked out of a crowd at night. */
 const HVT_TINT = 0x8c877c;
 const HVT_ACCENT = 0xd49a24;
+const HVT_GLOW = 0.9;
 const HVT_HEALTH = 160;
 /**
  * The target does not hold ground: once alert he wants cover a long way from
@@ -331,9 +342,12 @@ export class Enemy implements Damageable {
     const visual = model.instantiate({ castShadow: true, receiveShadow: true });
     this.visual = visual;
     visual.position.y = -OPERATOR.height / 2;
-    // A darker tint so enemies read apart from the operator and the range dummies; it bloodies as health drops.
-    this.tinted = spec.role === 'hvt' ? tintCharacter(visual, HVT_TINT, HVT_ACCENT, 0.9) : tintCharacter(visual, BASE_TINT, ACCENT_TINT, 0.2);
-    this.accentGlow = spec.role === 'hvt' ? 0.9 : 0.2;
+    // Maroon with red trim that glows, so a hostile reads at night apart from the operator and the range dummies; it bloodies as health drops.
+    this.accentGlow = spec.role === 'hvt' ? HVT_GLOW : ACCENT_GLOW;
+    this.tinted =
+      spec.role === 'hvt'
+        ? tintCharacter(visual, HVT_TINT, HVT_ACCENT, HVT_GLOW, { color: HVT_ACCENT, strength: RIM_STRENGTH })
+        : tintCharacter(visual, BASE_TINT, ACCENT_TINT, ACCENT_GLOW, { color: ACCENT_TINT, strength: RIM_STRENGTH });
     this.root.add(visual);
     scene.add(this.root);
     renderSync.attach(entities, this.eid, this.root);
@@ -387,6 +401,8 @@ export class Enemy implements Damageable {
       m.color.lerpColors(accent ? m.emissive : base, blood, accent ? t * 0.5 : t * 0.85);
       if (accent) m.emissiveIntensity = this.accentGlow * (1 - t);
     }
+    // The rim fades with the glow: a dead man has no outline.
+    setRim(this.tinted, RIM_STRENGTH * (1 - t));
   }
 
   /** The ragdoll owns the bones from here; the animator lets go so nothing fights it. */

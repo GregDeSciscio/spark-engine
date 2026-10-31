@@ -1,5 +1,7 @@
-import type * as THREE from 'three/webgpu';
+import * as THREE from 'three/webgpu';
+import { color, float, materialEmissive, materialReference, normalView, positionViewDirection } from 'three/tsl';
 import { findBone, type RagdollConfig } from '@spark/engine';
+
 
 /**
  * The showcase character (`tools/asset-pipeline/build-character.mjs`):
@@ -80,11 +82,59 @@ export const AIM_PITCH_RANGE = 45;
 export { findBone };
 
 /**
+ * A rim of light round a character's silhouette, strongest where its surface
+ * turns away from the eye, so the figure reads against a dark street however
+ * little light reaches it. Each material's `userData.rim` is its strength, for
+ * its owner to fade (`setRim`).
+ */
+export interface CharacterRim {
+  readonly color: THREE.ColorRepresentation;
+  readonly strength: number;
+}
+
+type FloatNode = ReturnType<typeof float>;
+
+/**
+ * The glow of a rimmed material: its own emissive, plus the rim in `hex`. One node
+ * per colour, shared by every material that wears it, and the strength read from
+ * each material by name, as its emissive intensity is: three keys a shader by its
+ * nodes' ids, so a node made per character made every character's shaders his own
+ * (169 more pipelines in the street).
+ */
+type GlowNode = NonNullable<THREE.MeshStandardNodeMaterial['emissiveNode']>;
+const rimGlows = new Map<number, GlowNode>();
+function rimGlow(hex: number): GlowNode {
+  let glow = rimGlows.get(hex);
+  if (!glow) {
+    const facing = normalView.dot(positionViewDirection).saturate();
+    const strength = materialReference('userData.rim', 'float') as unknown as FloatNode;
+    glow = materialEmissive.add(color(hex).mul(strength).mul(float(1).sub(facing).pow(3))) as unknown as GlowNode;
+    rimGlows.set(hex, glow);
+  }
+  return glow;
+}
+
+/** The same material as a node material (key by key, as three's renderer converts one), with a rim added to its glow. */
+function withRim(m: THREE.MeshStandardMaterial, rim: CharacterRim): THREE.MeshStandardMaterial {
+  const node = new THREE.MeshStandardNodeMaterial();
+  for (const key in m) (node as unknown as Record<string, unknown>)[key] = (m as unknown as Record<string, unknown>)[key];
+  node.userData = { ...m.userData, rim: rim.strength };
+  node.emissiveNode = rimGlow(new THREE.Color(rim.color).getHex());
+  return node as unknown as THREE.MeshStandardMaterial;
+}
+
+/** Fade the rim `tintCharacter` gave these materials (nothing for those without one). */
+export function setRim(materials: readonly THREE.Material[], strength: number): void {
+  for (const m of materials) if ('rim' in m.userData) m.userData.rim = strength;
+}
+
+/**
  * Recolour a character instance: the kit's `Main` material takes `main`,
  * `Accent` / `Accent_Dark` take `accent` (optionally glowing), `Black` stays
- * black. Materials are cloned per instance so tints never leak.
+ * black, and every part takes `rim` if there is one. Materials are cloned per
+ * instance so tints never leak.
  */
-export function tintCharacter(visual: THREE.Object3D, main: THREE.ColorRepresentation, accent: THREE.ColorRepresentation, emissive = 0): THREE.MeshStandardMaterial[] {
+export function tintCharacter(visual: THREE.Object3D, main: THREE.ColorRepresentation, accent: THREE.ColorRepresentation, emissive = 0, rim?: CharacterRim): THREE.MeshStandardMaterial[] {
   const out: THREE.MeshStandardMaterial[] = [];
   visual.traverse((o) => {
     const mesh = o as THREE.Mesh;
@@ -108,8 +158,9 @@ export function tintCharacter(visual: THREE.Object3D, main: THREE.ColorRepresent
         m.roughness = 0.7;
         m.metalness = 0.05;
       }
-      out.push(m);
-      return m;
+      const done = rim ? withRim(m, rim) : m;
+      out.push(done);
+      return done;
     });
     mesh.material = Array.isArray(mesh.material) ? cloned : (cloned[0] as THREE.Material);
   });
