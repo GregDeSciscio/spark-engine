@@ -50,7 +50,7 @@ Milestone 10's street mission is the place to prove it, because its objectives a
 
 ## What was built: the street (2026-10-31)
 
-The first mission to use destruction, on branch `destruction-street`. What follows is what the street does now, and the probes that hold it.
+The first mission to use destruction, built on branch `destruction-street` and merged into `main` the same day, after Greg played it. What follows is what the street does now, and the probes that hold it.
 
 ### The level
 
