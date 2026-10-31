@@ -692,9 +692,219 @@ const PROBES = [
       p.expect(stats.enemies.filter((e) => !e.dead).length === 9, `the whole garrison is back (${stats.enemies.filter((e) => !e.dead).length})`);
       p.expect((await p.alert()).tier === 'quiet', 'the sector is quiet again');
       p.expect(Math.abs(stats.feet[2] - 34) < 1, `the operator is back at the insert (z ${stats.feet[2].toFixed(1)})`);
+      const depot = await structure(p, 'depot');
+      p.expect(depot && depot.standing === depot.chunks, `the depot's facade stands again (${depot?.standing}/${depot?.chunks})`);
+    },
+  },
+  {
+    name: 'a-breach-opens-a-way-through',
+    describe: 'a breach charge on the bricked-up gap by the square cuts a door, the navmesh opens through it, and hostiles come through',
+    async run(p) {
+      // Unseen and unhurt: this is about the hole and who uses it, not a firefight.
+      await p.call('invulnerable', true);
+      await p.call('ghost', true);
+      const street = [-10, 0, GAP_Z];
+      const alley = [-21.5, 0, GAP_Z];
+      const before = await p.call('navPath', street, alley);
+      p.expect(before.complete && before.length > 30, `before, the way from the street into the alley here goes round by the square passage (${before.length.toFixed(0)} m)`);
+      // From the alley side, so the hostiles who come to look come from the street, through it.
+      if (!(await setBreach(p, -14.6, -12, 'from the alley side'))) return;
+      await p.call('teleport', -21.8, -8);
+      const atBlast = new Map();
+      const blew = await p.until('the charge blows', 5, () => p.call('structures'), (s) => s.breach === null);
+      if (blew === null) return;
+      for (const e of (await p.stats()).enemies) atBlast.set(e.name, e.feet[0]);
+      const wall = await structure(p, 'breach');
+      p.expect(wall.standing < wall.chunks && wall.standing > wall.chunks / 3, `it cut a door, not the wall: ${wall.chunks - wall.standing} of ${wall.chunks} chunks gone, the frame standing`);
+      await p.until('the navmesh tiles round the hole are rebuilt', 3, () => p.call('structures'), (s) => s.nav.pending === 0 && s.nav.rebuilt > 0);
+      const after = await p.call('navPath', street, alley);
+      p.expect(after.complete && after.length < 14, `the navmesh goes through the door now (${after.length.toFixed(1)} m against ${before.length.toFixed(0)})`);
+      await p.shot('breach-door');
+      // A hostile who was on the street side when it blew and is later on the alley side of the
+      // wall line, inside the gap, came through the door: there is no other way into that strip.
+      const through = await p.until('a hostile from the street comes through the door', 25, () => p.stats(), (s) =>
+        s.enemies.some((e) => !e.dead && (atBlast.get(e.name) ?? -99) > -12.5 && e.feet[0] < -13.8 && e.feet[2] > GAP[0] && e.feet[2] < GAP[1]),
+      );
+      if (through !== null) {
+        const s = await p.stats();
+        const who = s.enemies.filter((e) => !e.dead && (atBlast.get(e.name) ?? -99) > -12.5 && e.feet[0] < -13.8 && e.feet[2] > GAP[0] && e.feet[2] < GAP[1]).map((e) => e.name);
+        console.log(`    (through the door: ${who.join(', ')})`);
+      }
+    },
+  },
+  {
+    name: 'a-breach-raises-the-alert',
+    describe: 'a breach is a charge going off: the quiet sector goes alerted and the street comes to look, with nobody having seen the operator',
+    async run(p) {
+      await p.call('invulnerable', true);
+      // Nobody can see the operator, so whatever happens to the sector is the breach's doing.
+      await p.call('ghost', true);
+      if (!(await setBreach(p, -12.2, -14, 'from the street'))) return;
+      p.expect((await p.alert()).tier === 'quiet', 'the sector is quiet with the charge burning on the wall');
+      await p.call('teleport', -4, 10);
+      await p.until('the charge blows', 5, () => p.call('structures'), (s) => s.breach === null);
+      await p.until('the breach takes the sector to alerted', 2, () => p.alert(), (a) => a.tier === 'alerted');
+      const s = await p.stats();
+      const looking = s.enemies.filter((e) => !e.dead && e.state !== 'unaware');
+      p.expect(looking.length >= 4, `hostiles come to look (${looking.length}: ${looking.map((e) => `${e.name} ${e.state}`).join(', ')})`);
+      p.expect(s.enemies.filter((e) => e.posture === 'hunting').length >= 4, 'and the sector sweeps for whoever did it');
+      // Where they go is the hole: within a minute the nearest of them stands at it.
+      await p.until('a hostile gets to the breach', 20, () => p.stats(), (st) => st.enemies.some((e) => !e.dead && Math.hypot(e.feet[0] + 12.4, e.feet[2] - GAP_Z) < 3));
+    },
+  },
+  {
+    name: 'the-charge-brings-the-facade-down',
+    describe: "the Plant objective's charge, held until it blows, brings the depot's facade down and opens the depot's yard to the navmesh",
+    async run(p) {
+      await p.call('invulnerable', true);
+      await p.call('ghost', true);
+      await p.call('teleport', 0, -8);
+      await p.until('the square is reached', 3, () => p.objective(), (o) => o.kind === 'eliminate');
+      await p.call('damage', 'Broker', 1000);
+      await p.until('the broker is down', 3, () => p.objective(), (o) => o.kind === 'plant');
+      const standing = await structure(p, 'depot');
+      p.expect(standing && standing.standing === standing.chunks && standing.chunks > 200, `the depot's facade stands, ${standing?.chunks} chunks of it`);
+      const yard = await p.call('navPath', [0, 0, -60], [0, 0, -78]);
+      p.expect(!yard.complete, "the depot's yard behind it is out of the navmesh's reach");
+      await p.call('teleport', 0, -67.4);
+      await p.call('interact', true);
+      await p.until('the charge is armed', 8, () => p.objective(), (o) => o.phase === 'armed');
+      await p.call('interact', false);
+      // Hold the site from up the street: the garrison is sent to pull it, and is stopped the way
+      // `lockdown-on-casualties` makes its casualties, through the probe surface.
+      await p.call('teleport', 0, -42);
+      await p.call('lookAt', 0, 3, -70);
+      // A hostile is held in the yard behind the facade, a metre from it, where it will come down:
+      // what falls on him is a kill like any other (decision 4). The yard is walled, so he cannot
+      // get to the charge even if he is sent to pull it, and he is spared the worker cull.
+      const victim = 'Rifleman 4';
+      let blown = false;
+      for (let t = 0; t < 26 && !blown; t += POLL_FRAMES / FIXED_HZ) {
+        const o = await p.objective();
+        if (o.kind === 'extract') blown = true;
+        else {
+          for (const w of o.workers) if (w.name !== victim) await p.call('damage', w.name, 1000);
+          await p.call('placeHostile', victim, 1, -71.5);
+        }
+        await p.step(POLL_FRAMES);
+      }
+      if (!p.expect(blown, 'the charge holds until it blows')) return;
+      await p.step(20);
+      await p.shot('facade-coming-down');
+      const down = await p.until("the facade comes down: under a fifth of it still stands", 6, () => structure(p, 'depot'), (d) => d.standing < d.chunks / 5);
+      if (down !== null) {
+        await p.run(4);
+        await p.shot('facade-down');
+        await p.call('flushNav');
+        const open = await p.call('navPath', [0, 0, -60], [0, 0, -78]);
+        p.expect(open.complete, `the navmesh follows it down: the depot's yard is reachable over what is left (${open.length.toFixed(0)} m)`);
+      }
+      const crushed = (await p.stats()).enemies.find((e) => e.name === victim);
+      p.expect(crushed?.dead === true, `${victim}, in the yard behind it, is killed by what came down (dead: ${crushed?.dead}, health ${crushed?.health?.toFixed(0)})`);
+      p.expect((await p.stats()).health > 0, 'the operator is alive up the street');
+    },
+  },
+  {
+    name: 'a-checkpoint-keeps-the-structures',
+    describe: 'a reload puts every structure back as the checkpoint found it: a breach made before it stays, a facade blown after it stands again',
+    async run(p) {
+      await p.call('invulnerable', true);
+      await p.call('ghost', true);
+      if (!(await setBreach(p, -12.2, -14, 'from the street'))) return;
+      await p.call('teleport', -4, 6);
+      await p.until('the charge blows', 5, () => p.call('structures'), (s) => s.breach === null);
+      await p.run(2);
+      // The square moves the checkpoint, with the door in the wall.
+      await p.call('teleport', 0, -8);
+      await p.until('the square is reached and the checkpoint moves', 3, () => p.objective(), (o) => o.kind === 'eliminate');
+      const saved = await p.call('structures');
+      const wallAt = saved.list.find((s) => s.name === 'breach').standing;
+      p.expect(wallAt < 48 && saved.breachCharges === 1, `the checkpoint holds the breached wall (${wallAt} chunks standing) and one charge left (${saved.breachCharges})`);
+      // After it: the facade comes down (by the probe surface: the charge's own run is another probe's).
+      p.expect(await p.call('demolish', 0, 0, -68.6), "the facade is blown from its foot");
+      await p.until('the facade is down', 6, () => structure(p, 'depot'), (d) => d.standing < d.chunks / 5);
+      await p.call('invulnerable', false);
+      await p.call('hurt', 500);
+      await p.run(0.5);
+      p.expect((await p.stats()).health === 0, 'the operator is down');
+      await p.key('Enter');
+      await p.run(0.3);
+      const back = await p.call('structures');
+      const depot = back.list.find((s) => s.name === 'depot');
+      const wall = back.list.find((s) => s.name === 'breach');
+      p.expect(depot.standing === depot.chunks && depot.bodies === 0, `the facade stands again, whole (${depot.standing}/${depot.chunks}, ${depot.bodies} loose)`);
+      p.expect(wall.standing === wallAt, `the breach wall is as the checkpoint found it (${wall.standing} standing, saved ${wallAt})`);
+      p.expect(back.breachCharges === 1 && back.breach === null, `the kit is as it was: ${back.breachCharges} charge, nothing burning`);
+      await p.call('invulnerable', true);
+      await p.call('flushNav');
+      const door = await p.call('navPath', [-10, 0, GAP_Z], [-21.5, 0, GAP_Z]);
+      const yard = await p.call('navPath', [0, 0, -60], [0, 0, -78]);
+      p.expect(door.complete && door.length < 14 && !yard.complete, `the navmesh follows the reload: through the door (${door.length.toFixed(1)} m), not into the depot`);
+      await p.run(3);
+      const still = (await p.call('structures')).list.find((s) => s.name === 'depot');
+      p.expect(still.standing === still.chunks, 'and the facade stays up');
+    },
+  },
+  {
+    name: 'smoke-hides-the-operator',
+    describe: "a smoke cloud between a hostile and the operator blinds him at arm's length; once it clears he sees",
+    async run(p) {
+      await p.call('invulnerable', true);
+      await p.call('ghost', true);
+      // Inside close range, where the cone does not matter, so only the smoke can hide him.
+      const at = [3, 20];
+      const name = 'Rifleman 4';
+      await p.call('teleport', 0.5, 20);
+      p.expect(await p.call('placeHostile', name, ...at), `${name} is put two and a half metres from the operator`);
+      p.expect((await p.call('sees', name)) === true, 'in clear air he sees the operator');
+      await p.call('smoke', 1.75, 0.5, 20);
+      // Held there while the cloud grows; nobody perceives anything yet (ghost), so nothing else moves him.
+      for (let i = 0; i < 6; i++) {
+        await p.call('placeHostile', name, ...at);
+        await p.step(POLL_FRAMES);
+      }
+      p.expect((await p.call('sees', name)) === false, 'in the smoke he does not');
+      await p.call('ghost', false);
+      let worst = 0;
+      for (let i = 0; i < 9; i++) {
+        await p.call('placeHostile', name, ...at);
+        await p.step(POLL_FRAMES);
+        const e = (await p.stats()).enemies.find((x) => x.name === name);
+        worst = Math.max(worst, e.awareness);
+      }
+      p.expect(worst < 0.35, `three seconds at arm's length in the smoke and he has not noticed (awareness ${worst.toFixed(2)})`);
+      await p.until('once the smoke clears, he sees the operator', 20, async () => {
+        await p.call('placeHostile', name, ...at);
+        return p.stats();
+      }, (s) => s.enemies.find((x) => x.name === name)?.state === 'alert');
     },
   },
 ];
+
+/** The breach gap by the square, as street.py opens it: [z0, z1], and its middle. */
+const GAP = [-0.59, 2.01];
+const GAP_Z = (GAP[0] + GAP[1]) / 2;
+
+/** A structure's entry in `game.structures()`. */
+async function structure(p, name) {
+  return (await p.call('structures')).list.find((s) => s.name === name);
+}
+
+/**
+ * Stand at x on the breach gap's line, facing x `toward`, and hold F until the charge is on the
+ * wall. Fails the probe and returns false if the operator does not face a breachable wall there.
+ */
+async function setBreach(p, x, toward, side) {
+  await p.call('teleport', x, GAP_Z);
+  await p.call('lookAt', toward, 1.2, GAP_Z);
+  await p.run(0.2);
+  if (!p.expect((await p.call('structures')).facingBreach, `the operator faces the breach wall ${side}, and is offered the charge`)) return false;
+  await p.call('interact', true);
+  const set = await p.until('the breach charge is set, a second of holding F', 2, () => p.call('structures'), (s) => s.breach !== null);
+  await p.call('interact', false);
+  const s = await p.call('structures');
+  return p.expect(set !== null && s.breachCharges === 1, `one of the two charges is on the wall (${s.breachCharges} left, ${s.breach?.fuse.toFixed(1)} s fuse)`);
+}
 
 async function runProbe(browser, baseUrl, def, options) {
   const viewport = options.shots ? { width: 1280, height: 720 } : { width: 960, height: 540 };
