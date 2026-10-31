@@ -106,4 +106,80 @@ describe('dynamic smoke', () => {
     expect(inside / cloud.order.length).toBeGreaterThan(0.5);
     w.dispose();
   });
+
+  describe('its sprites', () => {
+    type SpriteView = { sprite: THREE.Sprite; pos: THREE.InstancedBufferAttribute; alpha: THREE.InstancedBufferAttribute; shade: THREE.InstancedBufferAttribute };
+    const spritesOf = (smoke: SmokeSystem): SpriteView[] => Object.values((smoke as unknown as { sprites: Record<string, SpriteView> }).sprites);
+    const attrs = (s: SpriteView): THREE.InstancedBufferAttribute[] => [s.pos, s.alpha, s.shade];
+    /** What the renderer does with a frame: draws what is visible, uploads what it flagged, and forgets the ranges. */
+    const draw = (smoke: SmokeSystem): void => {
+      for (const s of spritesOf(smoke)) {
+        if (!s.sprite.visible) continue;
+        (s.sprite.onBeforeRender as () => void)();
+        for (const a of attrs(s)) a.clearUpdateRanges();
+      }
+    };
+    const frames = (smoke: SmokeSystem, seconds: number): void => {
+      for (let i = 0; i < seconds * 60; i++) {
+        smoke.update(1 / 60);
+        draw(smoke);
+      }
+    };
+
+    it('upload nothing with no smoke, and stop drawing once they have been drawn', async () => {
+      const w = await sealed();
+      const versions = spritesOf(w.smoke).flatMap((s) => attrs(s).map((a) => a.version));
+      w.smoke.update(1 / 60);
+      // Not drawn yet: the warm-up has to see them, or the first grenade compiles their shader.
+      for (const s of spritesOf(w.smoke)) expect(s.sprite.visible).toBe(true);
+      frames(w.smoke, 1);
+      for (const s of spritesOf(w.smoke)) expect(s.sprite.visible).toBe(false);
+      expect(spritesOf(w.smoke).flatMap((s) => attrs(s).map((a) => a.version))).toEqual(versions);
+      w.dispose();
+    });
+
+    it('upload only the sprites in use, and only the positions that changed', async () => {
+      const w = await sealed();
+      frames(w.smoke, 0.1);
+      w.smoke.spawn('smoke', new THREE.Vector3(0, 1.5, 0));
+      w.smoke.update(1 / 60);
+      const [s] = spritesOf(w.smoke);
+      const n = s!.sprite.count;
+      expect(s!.sprite.visible).toBe(true);
+      expect(n).toBeGreaterThan(10);
+      // The cloud's first voxels: their positions, their alphas and shades, and nothing past them.
+      expect(s!.pos.updateRanges).toEqual([{ start: 0, count: 3 * n }]);
+      expect(s!.alpha.updateRanges).toEqual([{ start: 0, count: n }]);
+      expect(s!.shade.updateRanges).toEqual([{ start: 0, count: n }]);
+      draw(w.smoke);
+      // Grown to the room: the voxels stay put, so only their alphas and shades go up.
+      frames(w.smoke, 2);
+      w.smoke.update(1 / 60);
+      const full = s!.sprite.count;
+      expect(full).toBeLessThan(s!.alpha.count / 10);
+      expect(s!.pos.updateRanges).toEqual([]);
+      expect(s!.alpha.updateRanges).toEqual([{ start: 0, count: full }]);
+      w.dispose();
+    });
+
+    it('park under the ground when the cloud is gone, and come back for the next', async () => {
+      const w = await sealed();
+      frames(w.smoke, 0.1);
+      w.smoke.spawn('smoke', new THREE.Vector3(0, 1.5, 0));
+      frames(w.smoke, 14);
+      const [s] = spritesOf(w.smoke);
+      expect(w.smoke.cloudCount).toBe(0);
+      expect(s!.sprite.visible).toBe(false);
+      expect(s!.sprite.count).toBe(1);
+      expect([s!.pos.getY(0), s!.alpha.getX(0)]).toEqual([-60, 0]);
+      w.smoke.spawn('smoke', new THREE.Vector3(0, 1.5, 0));
+      w.smoke.update(1 / 60);
+      expect(s!.sprite.visible).toBe(true);
+      expect(s!.sprite.count).toBeGreaterThan(10);
+      // The parked sprite's slot is the new cloud's first: its position goes up with the rest.
+      expect(s!.pos.getY(0)).toBeGreaterThan(0);
+      expect(s!.pos.updateRanges[0]?.start).toBe(0);
+      w.dispose();
+    });
+  });
 });

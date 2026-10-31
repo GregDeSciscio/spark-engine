@@ -81,8 +81,8 @@
       "cpuMs": 14.016666666883975,
       "renderMs": 12.368333333327124,
       "gpuMs": 3.6843519999999996,
-      "drawCalls": 801,
-      "triangles": 1726516
+      "drawCalls": 797,
+      "triangles": 1726508
     },
     "slice-yard-webgpu-high": {
       "fps": 157.15034049248106,

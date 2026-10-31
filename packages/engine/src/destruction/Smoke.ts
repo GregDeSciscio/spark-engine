@@ -258,12 +258,34 @@ class Cloud {
   }
 }
 
+/**
+ * One kind's sprites. `cell` is the voxel each slot holds (its position is already uploaded).
+ * `parked`: no cloud of the kind, one invisible sprite under the ground. `drawn`: the renderer has
+ * drawn it once, so its pipeline exists (at the warm-up, for a structure that loads with its level)
+ * and it can stop drawing while parked without the next grenade compiling it.
+ */
+interface SpriteSet {
+  sprite: THREE.Sprite;
+  pos: THREE.InstancedBufferAttribute;
+  alpha: THREE.InstancedBufferAttribute;
+  shade: THREE.InstancedBufferAttribute;
+  cell: Float64Array;
+  parked: boolean;
+  drawn: boolean;
+}
+
+/** Upload `count` items of `attr` from `start` with the next draw, not the whole buffer. */
+function upload(attr: THREE.InstancedBufferAttribute, start: number, count: number): void {
+  attr.addUpdateRange(start * attr.itemSize, count * attr.itemSize);
+  attr.needsUpdate = true;
+}
+
 export class SmokeSystem {
   private readonly clouds: Cloud[] = [];
   private readonly debris: Debris;
   private readonly pieces: readonly Piece[];
   readonly object: THREE.Group = new THREE.Group();
-  private readonly sprites: Record<SmokeKind, { sprite: THREE.Sprite; pos: THREE.InstancedBufferAttribute; alpha: THREE.InstancedBufferAttribute; shade: THREE.InstancedBufferAttribute; cell: Float64Array }>;
+  private readonly sprites: Record<SmokeKind, SpriteSet>;
   private dirty = false;
   private reshapeTimer = 0;
   private readonly tmp = new THREE.Vector3();
@@ -274,7 +296,7 @@ export class SmokeSystem {
     this.debris = debris;
     this.pieces = pieces;
     const capacity = PER_CLOUD * MAX_CLOUDS;
-    const make = (kind: SmokeKind): { sprite: THREE.Sprite; pos: THREE.InstancedBufferAttribute; alpha: THREE.InstancedBufferAttribute; shade: THREE.InstancedBufferAttribute; cell: Float64Array } => {
+    const make = (kind: SmokeKind): SpriteSet => {
       const pos = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3).setUsage(THREE.DynamicDrawUsage);
       const alpha = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1).setUsage(THREE.DynamicDrawUsage);
       const shade = new THREE.InstancedBufferAttribute(new Float32Array(capacity).fill(1), 1).setUsage(THREE.DynamicDrawUsage);
@@ -305,7 +327,11 @@ export class SmokeSystem {
       sprite.frustumCulled = false;
       sprite.renderOrder = 10;
       this.object.add(sprite);
-      return { sprite, pos, alpha, shade, cell: new Float64Array(capacity).fill(-1) };
+      const set: SpriteSet = { sprite, pos, alpha, shade, cell: new Float64Array(capacity).fill(-1), parked: true, drawn: false };
+      sprite.onBeforeRender = () => {
+        set.drawn = true;
+      };
+      return set;
     };
     this.sprites = { smoke: make('smoke'), gas: make('gas') };
   }
@@ -448,6 +474,8 @@ export class SmokeSystem {
       if (cloud.age > KINDS[cloud.kind].seconds) this.clouds.splice(i, 1);
     }
     const counts: Record<SmokeKind, number> = { smoke: 0, gas: 0 };
+    // The first and last slot whose position was rewritten this frame, by kind.
+    const moved: Record<SmokeKind, [number, number]> = { smoke: [Infinity, -1], gas: [Infinity, -1] };
     for (const cloud of this.clouds) {
       const k = KINDS[cloud.kind];
       cloud.grow(Math.ceil((cloud.budget / GROW_SECONDS) * dt));
@@ -470,23 +498,42 @@ export class SmokeSystem {
         if (out.cell[n] !== c + cloud.id) {
           out.cell[n] = c + cloud.id;
           out.pos.setXYZ(n, cloud.centers[c * 3]!, cloud.centers[c * 3 + 1]!, cloud.centers[c * 3 + 2]!);
+          const span = moved[cloud.kind];
+          span[0] = Math.min(span[0], n);
+          span[1] = Math.max(span[1], n);
         }
         out.alpha.setX(n, cloud.density[c]! * k.alpha * life * fringe);
         out.shade.setX(n, cloud.covered[c] ? 0.62 : 1);
       }
     }
+    // Only what changed goes to the GPU. The buffers are sized for four full clouds (about 245 KB a
+    // kind), and uploading them whole every frame, smoke or none, cost the showcase's street, with
+    // two structures, about 0.36 ms of render submission a frame standing.
     for (const kind of ['smoke', 'gas'] as const) {
       const s = this.sprites[kind];
-      // Never zero instances: one invisible sprite under the ground keeps the shader compiled from load on.
-      if (counts[kind] === 0) {
-        s.pos.setXYZ(0, 0, -60, 0);
-        s.alpha.setX(0, 0);
-        s.cell[0] = -1;
+      const n = Math.min(counts[kind], s.alpha.count);
+      if (n === 0) {
+        // Never zero instances: one invisible sprite under the ground keeps the shader compiled
+        // from load on. Parked once; once it has been drawn, it stops drawing until there is smoke.
+        if (!s.parked) {
+          s.parked = true;
+          s.pos.setXYZ(0, 0, -60, 0);
+          s.alpha.setX(0, 0);
+          s.cell[0] = -1;
+          upload(s.pos, 0, 1);
+          upload(s.alpha, 0, 1);
+          s.sprite.count = 1;
+        }
+        if (s.drawn) s.sprite.visible = false;
+        continue;
       }
-      s.sprite.count = Math.max(1, counts[kind]);
-      s.pos.needsUpdate = true;
-      s.alpha.needsUpdate = true;
-      s.shade.needsUpdate = true;
+      s.parked = false;
+      s.sprite.visible = true;
+      s.sprite.count = n;
+      const [first, last] = moved[kind];
+      if (last >= first) upload(s.pos, first, last - first + 1);
+      upload(s.alpha, 0, n);
+      upload(s.shade, 0, n);
     }
   }
 
