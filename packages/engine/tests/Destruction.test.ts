@@ -113,6 +113,36 @@ describe('Destruction', () => {
     r.dispose();
   });
 
+  it("puts its chunks on the game's layer, standing, loose and settled, so the game's own queries meet them", async () => {
+    const r = await rig();
+    const d = new Destruction({ entities: r.entities, physics: r.physics, random: new Random(7) }, { pieces: buildBuilding().pieces }, { layer: 'world' });
+    for (const s of d.systems()) r.entities.addSystem(s);
+    r.frames(1);
+    const from = { x: -4.5, y: 0.5, z: -20 };
+    const along = { x: 0, y: 0, z: 1 };
+    // A ray that only sees the world layer stops at the wall; one that only sees the default layer passes it.
+    const hit = r.physics.raycast(from, along, 50, { layers: 'world' })!;
+    expect(hit.eid).toBe(d.entity);
+    expect(r.physics.raycast(from, along, 50, { layers: 'default' })?.eid).not.toBe(d.entity);
+    d.explode({ x: hit.point.x, y: hit.point.y, z: hit.point.z + 0.2 }, 1.6, hit.normal);
+    const world = r.physics.layers.mask('world');
+    const states = { standing: 0, loose: 0, settled: 0, elsewhere: 0 };
+    for (let f = 0; f < 240; f++) {
+      r.frames(1);
+      for (const p of d.pieces) {
+        const c = d.debris.colliderOf(p.id);
+        if (c === null) continue;
+        const state = d.debris.state[p.id]!;
+        states[state === STANDING ? 'standing' : state >= 0 ? 'loose' : 'settled']++;
+        if (r.physics.bodies.colliderRecord(c)!.rc.collisionGroups() >>> 16 !== world) states.elsewhere++;
+      }
+    }
+    expect(states.loose).toBeGreaterThan(0);
+    expect(states.settled).toBeGreaterThan(0);
+    expect(states.elsewhere).toBe(0);
+    r.dispose();
+  });
+
   it('pops a chunk after three hits, along the shot', async () => {
     const r = await rig();
     const d = make(r);

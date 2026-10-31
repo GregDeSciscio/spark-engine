@@ -39,7 +39,10 @@ export interface DebrisSettings {
   pileAfterTicks: number;
 }
 
-export type DebrisOptions = { [K in keyof DebrisSettings]?: DebrisSettings[K] | undefined };
+export type DebrisOptions = { [K in keyof DebrisSettings]?: DebrisSettings[K] | undefined } & {
+  /** The physics layer every chunk's collider is on, standing, loose or settled (`Destruction`'s `layer`). Default `'default'`. */
+  layer?: string | undefined;
+};
 
 /**
  * What the debris layer holds, as plain data (`Debris.save`): chunks gone, rubble by the settling it
@@ -254,6 +257,8 @@ export class Debris implements BudgetMember {
   readonly physics: PhysicsWorld;
   /** The structure's entity: owner of every collider here. */
   readonly owner: Entity;
+  /** The physics layer of every collider here. */
+  readonly layer: string;
   private readonly pieces: readonly Piece[];
   private readonly random: Random;
   private readonly shapes: ChunkShape[];
@@ -337,6 +342,7 @@ export class Debris implements BudgetMember {
     budget.join(this);
     this.physics = physics;
     this.owner = owner;
+    this.layer = options.layer ?? 'default';
     this.pieces = pieces;
     this.random = random;
     this.shapes = pieces.map(chunkShape);
@@ -371,7 +377,7 @@ export class Debris implements BudgetMember {
     // Standing chunks report what presses on them: loose weight resting on the structure is Strain's to carry.
     // Loose and settled ones report being squeezed: debris can't hold up what a column could.
     const forceEvents = body === this.building ? RESTING_FORCE : SQUEEZE_FORCE;
-    const base = { owner: this.owner, part: piece, position, rotation, density, friction: FRICTION, restitution: RESTITUTION, forceEvents };
+    const base = { owner: this.owner, part: piece, position, rotation, density, friction: FRICTION, restitution: RESTITUTION, forceEvents, layer: this.layer };
     const bodies = this.physics.bodies;
     if (shape.kind === 'mesh') {
       try {

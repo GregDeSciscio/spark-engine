@@ -133,6 +133,12 @@ export interface DestructionOptions {
   /** Gravity (m/s²) for hanging loads. Default: the physics world's. */
   gravity?: number | undefined;
   /**
+   * The physics layer of the structure's chunks, standing, loose and settled. Default `'default'`.
+   * A game whose sight lines, shots, camera and characters only meet its own world layer puts its
+   * structures on it: on `'default'` a standing wall was air to every one of them.
+   */
+  layer?: string | undefined;
+  /**
    * The physics world's solver iterations are raised to at least this while
    * the structure lives (hinge chains and ropes want a stiffer solve than
    * Rapier's 4; at 4 a hinge rig shook and a 269 ms step was seen). Default 6.
@@ -519,7 +525,7 @@ export class Destruction implements Disposable {
     // A preset's `debrisBudget` scales the defaults; budgets a game sets itself stand as they are.
     const budgets = budgetsOf(this.physics);
     const scale = deps.quality?.debrisBudget ?? 1;
-    const debrisOptions = { ...options.debris, maxBodies: options.debris?.maxBodies ?? Math.round(DEFAULT_DEBRIS.maxBodies * scale) };
+    const debrisOptions = { ...options.debris, layer: options.layer ?? options.debris?.layer, maxBodies: options.debris?.maxBodies ?? Math.round(DEFAULT_DEBRIS.maxBodies * scale) };
     const hingeOptions = { ...options.hinges, maxLinks: options.hinges?.maxLinks ?? Math.round(DEFAULT_HINGES.maxLinks * scale) };
     this.debris = new Debris(this.physics, this.entity, pieces, debrisOptions, this.random.fork(), budgets.bodies);
     this.hinges = new Hinges(this.debris, connections, pieces, hingeOptions, budgets.links);
