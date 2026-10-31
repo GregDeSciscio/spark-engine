@@ -19,12 +19,22 @@ Everything gameplay-relevant is a custom property on an object, never a name:
     spark.type=prop       prop/scale                   a prop from the CC0 kit (tools/asset-pipeline/fetch-polyhaven.mjs)
     spark.type=mantle     hx/hz/top                    a low obstacle the operator vaults: an axis-aligned
                                                        footprint round the empty, from its height up to `top`
+    spark.type=destructible  structure/piece[/cell]    a box of a destructible structure (ADR-011): no COL_
+                          [breach]                     twin, the structure collides with its own chunks;
+                                                       `breach` marks a wall a breach charge can open
 
 The street has three lanes (docs/design/milestone-10-gaps.md, gap 10): the
 road itself; a service alley behind the west row, reached through three
 passages between buildings; and a fire escape up the east facades to a
 catwalk over the square and the broker's beat. Every other gap between
-buildings is walled off, so those are the only ways round.
+buildings is walled off, so those are the only ways round, but for one
+(docs/design/destruction-in-missions.md): the gap by the square is bricked
+up instead, a wall the operator can breach into the alley.
+
+Two structures are destructible, and nothing else: the depot's facade
+across the south end, which the mission's charge brings down, and that
+breach wall. The landmark facades stay static. A structure's material
+names are surface names too, so its chunks wear brick and concrete.
 
 Collision is a COL_<name> twin of each solid, marked spark.collider=box so
 the loader builds a box body from its bounds (and its rotation: the fire
@@ -87,6 +97,28 @@ OVERWATCH_Z = (-40.5, -13.5)
 STAIR_X = (10.8, 12.4)
 STAIR_FOOT_Z = -5.0
 STAIR_STEPS = 18
+# The breach: the gap in the west row nearest this z, by the square, opened to
+# this width like a passage and bricked up across the yard-wall line. The
+# alley's north end is behind it.
+BREACH_GAP_Z = 0.3
+BREACH_WIDTH = 2.6
+# Chunk size (m) of the breach wall: fine enough that a person-sized hole
+# leaves jambs and a lintel standing round it.
+BREACH_CELL = 0.45
+
+# ---- the depot -------------------------------------------------------------------
+# Its facade closes the street's south end: brick on a concrete footing under a
+# concrete coping, built in bays and lifts, and the one building front that
+# comes down. Behind it a walled yard, static, so the level stays closed when
+# it falls. The facade's street face is where the end wall's was (STREET_Z_MIN).
+DEPOT_HALF_X = 12.0
+DEPOT_HEIGHT = 8.0
+DEPOT_THICK = 0.4
+DEPOT_FOOTING = 0.9
+DEPOT_COPING = 0.3
+DEPOT_BAYS = 6
+DEPOT_LIFT = 4.5
+DEPOT_YARD = 12.0
 
 
 def stair_height(z):
@@ -225,11 +257,13 @@ class Level:
         self.collision = bpy.data.collections.new('Collision')
         self.gameplay = bpy.data.collections.new('Gameplay')
         self.props = bpy.data.collections.new('Props')
-        for c in (self.render, self.collision, self.gameplay, self.props):
+        self.structures = bpy.data.collections.new('Structures')
+        for c in (self.render, self.collision, self.gameplay, self.props, self.structures):
             self.scene.collection.children.link(c)
         self.col_mesh = unit_cube('COL_unit_cube')
         self.meshes = {}
         self.prop_counts = {}
+        self.structure_counts = {}
 
     def cube_for(self, mat):
         if mat.name not in self.meshes:
@@ -284,6 +318,21 @@ class Level:
         self.render.objects.link(obj)
         if collide:
             self.collider(name, x, y, z, hx, hy, hz)
+        return obj
+
+    def destructible(self, structure, piece, x, y, z, hx, hy, hz, mat, **extra):
+        """A box of a destructible structure: rendered (its material names its chunks' surface), no collider, spark.* on the object."""
+        n = self.structure_counts.get(structure, 0)
+        self.structure_counts[structure] = n + 1
+        obj = bpy.data.objects.new(f'{structure}_{piece}_{n}', self.cube_for(mat))
+        obj.location = to_blender(x, y, z)
+        obj.scale = (2 * hx, 2 * hz, 2 * hy)
+        obj['spark.type'] = 'destructible'
+        obj['spark.structure'] = structure
+        obj['spark.piece'] = piece
+        for key, value in extra.items():
+            obj[f'spark.{key}'] = value
+        self.structures.objects.link(obj)
         return obj
 
     def empty(self, name, x, y, z, props, display='PLAIN_AXES', size=0.5, yaw=0.0, collection=None):
@@ -382,8 +431,8 @@ def build(level: Level):
             setback = rng.uniform(0, 1.5)
             z0, z1 = z, z + depth
             if side < 0 and prev_z1 is not None:
-                # A gap that is a passage is opened to its width by pulling this building's near end back.
-                for _, target, width in PASSAGES:
+                # A gap that is a passage (or the breach) is opened to its width by pulling this building's near end back.
+                for _, target, width in PASSAGES + [('breach', BREACH_GAP_Z, BREACH_WIDTH)]:
                     if abs((prev_z1 + z0) / 2 - target) < GAP_WINDOW and z0 - prev_z1 < width:
                         z0 = prev_z1 + width
             if prev_z1 is not None:
@@ -538,8 +587,30 @@ def build(level: Level):
     level.prop('portable_generator', -6.5, -6, yaw=0.9)
 
     # ---- the ends: walls so the street reads as enclosed --------------------------
-    level.box('wall_far', 0, 6, STREET_Z_MIN - 1, STREET_HALF_WIDTH + SIDEWALK + 2, 6, 1, facade)
+    # The south end is the depot (below); its yard's back wall stands where the
+    # level's far end now is, and its side walls close the yard behind the rows.
+    yard_back = STREET_Z_MIN - DEPOT_YARD
+    level.box('depot_back', 0, 6, yard_back - 0.5, STREET_HALF_WIDTH + SIDEWALK + 2, 6, 0.5, facade)
+    for side in (-1, 1):
+        level.box(f'depot_side_{"L" if side < 0 else "R"}', side * (DEPOT_HALF_X + 0.5), 5, (STREET_Z_MIN + yard_back) / 2, 0.5, 5, DEPOT_YARD / 2, facade)
     level.box('wall_near', 0, 6, STREET_Z_MAX + 1, STREET_HALF_WIDTH + SIDEWALK + 2, 6, 1, facade)
+
+    # ---- the depot's facade: the structure the mission's charge brings down ----------
+    # Bays and lifts are its elements (what falls together once it is loose); faces
+    # meet face to face, so the engine glues them, and the footing to the ground.
+    fz = STREET_Z_MIN - DEPOT_THICK / 2
+    bay = 2 * DEPOT_HALF_X / DEPOT_BAYS
+    lifts = ((DEPOT_FOOTING, DEPOT_LIFT), (DEPOT_LIFT, DEPOT_HEIGHT))
+    for b in range(DEPOT_BAYS):
+        bx = -DEPOT_HALF_X + (b + 0.5) * bay
+        level.destructible('depot', 'wall', bx, DEPOT_FOOTING / 2, fz, bay / 2, DEPOT_FOOTING / 2, DEPOT_THICK / 2, ledge)
+        for y0, y1 in lifts:
+            level.destructible('depot', 'wall', bx, (y0 + y1) / 2, fz, bay / 2, (y1 - y0) / 2, DEPOT_THICK / 2, facade)
+        level.destructible('depot', 'wall', bx, DEPOT_HEIGHT + DEPOT_COPING / 2, fz, bay / 2, DEPOT_COPING / 2, DEPOT_THICK / 2, ledge)
+    # The yard behind: two containers, dark, so a facade gone shows a depot and not a void.
+    yard_mid = (STREET_Z_MIN + yard_back) / 2
+    level.box('depot_container_0', -6.5, 1.3, yard_mid - 1.5, 1.2, 1.3, 3.0, dumpster)
+    level.box('depot_container_1', 5.0, 1.3, yard_back + 2.0, 3.0, 1.3, 1.2, roof)
 
     # ---- skyline: emissive backdrop cards beyond each end and along the sides, no collision ----
     level.box('skyline_far', 0, 38, STREET_Z_MIN - 45, 120, 38, 0.5, skyline, collide=False)
@@ -564,12 +635,13 @@ def build(level: Level):
 
     passages = {pid: nearest_gap(target) for pid, target, _ in PASSAGES}
     vault_gap = nearest_gap(VAULT_GAP_Z)
-    if vault_gap in passages.values():
-        raise RuntimeError('street: the vault gap is also a passage')
+    breach_gap = nearest_gap(BREACH_GAP_Z)
+    if vault_gap in passages.values() or breach_gap in passages.values() or breach_gap == vault_gap:
+        raise RuntimeError('street: the vault gap, the breach gap and the passages must all be different gaps')
     yard_x = STREET_HALF_WIDTH + SIDEWALK + 1.9
     for side in (-1, 1):
         for k, (g0, g1) in enumerate(gaps[side]):
-            if side < 0 and ((g0, g1) in passages.values() or (g0, g1) == vault_gap):
+            if side < 0 and ((g0, g1) in passages.values() or (g0, g1) in (vault_gap, breach_gap)):
                 continue
             wz, whz = (g0 + g1) / 2, (g1 - g0) / 2 + 0.3
             lane_brick.box(side * yard_x, 1.8, wz, 0.2, 1.8, whz)
@@ -586,6 +658,12 @@ def build(level: Level):
     level.collider('vault_wall', -yard_x, 0.55, vz, 0.15, 0.55, vhz)
     ledges.box(-yard_x, 1.12, vz, 0.2, 0.03, vhz)
     level.mantle('vault_wall', -yard_x, 0, vz, 0.15, (v1 - v0) / 2, 1.1)
+    # The breach gap: a yard wall's height and line, bricked up across the gap from
+    # building to building (a centimetre short at each end, so no chunk starts out
+    # pressed into a facade's collider), with no coping or gate: newer brick, the
+    # one a breach charge can open into the alley's north end.
+    b0, b1 = breach_gap
+    level.destructible('breach', 'wall', -yard_x, 1.8, (b0 + b1) / 2, 0.2, 1.8, (b1 - b0) / 2 - 0.01, facade, cell=BREACH_CELL, breach=True)
 
     # ---- the alley: a service lane behind the west row ---------------------------
     # Dark by construction (the far blocks shade its floor from the moon and it has
@@ -855,6 +933,8 @@ def build(level: Level):
         'props': sum(level.prop_counts.values()),
         'passages': {pid: (round(g0, 2), round(g1, 2)) for pid, (g0, g1) in passages.items()},
         'vault_gap': (round(vault_gap[0], 2), round(vault_gap[1], 2)),
+        'breach_gap': (round(breach_gap[0], 2), round(breach_gap[1], 2)),
+        'destructible_boxes': dict(level.structure_counts),
     }
 
 
@@ -881,6 +961,7 @@ def export(level: Level, directory, summary):
         'collision': len(level.collision.objects),
         'gameplay': len(level.gameplay.objects),
         'props': len(level.props.objects),
+        'structures': len(level.structures.objects),
         **summary,
     }
     print(f'street: wrote {blend} and {glb} ({counts})')
