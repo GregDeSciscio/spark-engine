@@ -416,7 +416,7 @@ def build(level: Level):
     # ---- buildings: slabs along both sides, dressed --------------------------------
     # Every draw from `rng` happens in the order it always has, whatever the lanes
     # change about a building's shape, so the rest of the street (the east row, the
-    # cables, the crates in the road) keeps the layout its seed gave it.
+    # cables) keeps the layout its seed gave it.
     neon_index = 0
     building_faces = []
     west_row = []
@@ -532,24 +532,63 @@ def build(level: Level):
             bz += 7.0
 
     # ---- cover: crates and low barriers in the street ---------------------------
-    # A single crate and a barrier are waist high: mantle zones. A stacked crate is two metres and is not.
-    for i in range(22):
-        big = rng.random() < 0.4
-        hx = 1.0 if big else 0.5
-        hy = 0.5
-        hz = 0.5
-        x = rng.uniform(-STREET_HALF_WIDTH + 1.5, STREET_HALF_WIDTH - 1.5)
-        z = rng.uniform(STREET_Z_MIN + 6, STREET_Z_MAX - 12)
-        level.box(f'crate_{i}', x, hy, z, hx, hy, hz, crate)
-        if big and rng.random() < 0.5:
-            level.box(f'crate_{i}_top', x, 3 * hy, z, 0.5, hy, 0.5, crate)
+    # Placed for the mission's fights. They used to be scattered from the seed,
+    # which left the broker's beat with no full-height cover, one crate between
+    # the insert and the square, and six pieces piled into four metres short of
+    # the depot. Each fight now has a two-metre stack on the operator's side of
+    # it, as far from the garrison's own cover search (7 m round a rifleman,
+    # `Enemy.ts`) as the patrols allow. Some pieces stand in the middle of the
+    # road on purpose. With the centre line clear, a hunting garrison walks it in
+    # single file and jams wherever it converges, so the sector never settles
+    # and nobody gets through a breach (`the-street-calms-down` and
+    # `a-breach-opens-a-way-through` both failed until three pieces went back).
+    # A crate, a wide crate and a barrier are waist high: mantle zones. A stack
+    # is two metres and is not.
+    cover = [
+        # The insert, and the last leg of the extraction: a stack to look down the
+        # street from before the first patrol, and one wide crate on the approach.
+        ('insert', 4.3, 25.4, 'crate'),
+        ('insert_stack', 4.5, 20.0, 'stack'),
+        ('approach', -5.5, 10.0, 'wide'),
+        # The square. square_n is the crate the mantle probe vaults (the single crate nearest x 1, z 0).
+        ('square_n', 1.06, 0.44, 'crate'),
+        ('square_w', -6.64, -0.69, 'stack'),
+        ('square_e', 4.65, -0.64, 'barrier'),
+        ('square_se', 6.58, -5.63, 'wide'),
+        ('square_s', -2.41, -13.12, 'crate'),
+        ('square_stack', 3.5, -13.3, 'stack'),
+        # The broker's beat. The stack is the firing line onto it, 18 m from his
+        # loop; the rest stand inside his guards' loops, where they were.
+        ('broker_stack', -2.5, -20.0, 'stack'),
+        ('broker_w', -5.56, -25.15, 'wide'),
+        ('broker_mid', 1.9, -26.01, 'barrier'),
+        ('broker_e', 7.24, -32.47, 'crate'),
+        ('broker_sw', -7.23, -33.5, 'crate'),
+        ('broker_se', 3.89, -37.32, 'wide'),
+        # The depot. The stack with the barrier and the crate either side of it is
+        # where the charge is held from, 16 m off it and past the blast.
+        ('depot_n', -6.74, -45.44, 'stack'),
+        ('depot_nw', -3.62, -50.26, 'crate'),
+        ('depot_stack', -4.5, -53.0, 'stack'),
+        ('depot_e', 6.52, -54.22, 'crate'),
+        ('depot_mid', -2.13, -55.43, 'barrier'),
+        ('depot_se', 5.34, -57.87, 'wide'),
+        ('depot_c', 0.18, -58.09, 'crate'),
+        ('depot_sw', -3.52, -60.36, 'wide'),
+        ('depot_s', 3.33, -62.21, 'wide'),
+        ('depot_wall', -2.29, -62.33, 'stack'),
+    ]
+    for name, x, z, kind in cover:
+        if kind == 'barrier':
+            level.box(f'barrier_{name}', x, 0.4, z, 1.6, 0.4, 0.18, barrier)
+            level.mantle(f'barrier_{name}', x, 0, z, 1.6, 0.18, 0.8)
+            continue
+        hx = 0.5 if kind == 'crate' else 1.0
+        level.box(f'crate_{name}', x, 0.5, z, hx, 0.5, 0.5, crate)
+        if kind == 'stack':
+            level.box(f'crate_{name}_top', x, 1.5, z, 0.5, 0.5, 0.5, crate)
         else:
-            level.mantle(f'crate_{i}', x, 0, z, hx, hz, 2 * hy)
-    for i in range(6):
-        x = rng.uniform(-STREET_HALF_WIDTH + 2, STREET_HALF_WIDTH - 2)
-        z = rng.uniform(STREET_Z_MIN + 10, STREET_Z_MAX - 16)
-        level.box(f'barrier_{i}', x, 0.4, z, 1.6, 0.4, 0.18, barrier)
-        level.mantle(f'barrier_{i}', x, 0, z, 1.6, 0.18, 0.8)
+            level.mantle(f'crate_{name}', x, 0, z, hx, 0.5, 1.0)
 
     # ---- props from the CC0 kit ---------------------------------------------------------
     kerb_l = -(STREET_HALF_WIDTH + 0.9)
@@ -825,7 +864,12 @@ def build(level: Level):
     # the square and over the broker's beat. The stair is a tilted box collider
     # under rendered treads, so the character controller walks it and the
     # navmesh covers it (hostiles can follow). A knee-high apron along the street
-    # edge stops a walk-off without being cover from the street.
+    # edge stops a walk-off without being cover from the street. It stays knee
+    # high on purpose. A waist-high guard over the broker's beat was tried and
+    # made the catwalk one-way: a hostile looks for the middle of the operator's
+    # body, and the operator's gun fires from his shoulder, which leans out over
+    # the edge. Crouched at the guard, or standing half a metre back from it, he
+    # could shoot the street and nothing on it could see him.
     ox0, ox1 = OVERWATCH_X
     oz0, oz1 = OVERWATCH_Z
     oy = OVERWATCH_Y

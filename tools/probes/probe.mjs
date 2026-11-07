@@ -382,8 +382,14 @@ const PROBES = [
       // The alley's watcher is there to make the walk dangerous, and he will
       // shoot; a probe about the route should not fail on a firefight. It
       // starts at the square by teleport, because the walk up from the insert
-      // is start-to-extraction's business.
+      // is start-to-extraction's business. And nobody perceives the operator:
+      // the visibility meter counts a muzzle flash as light, so a lane walked
+      // through a firefight reads as bright as the guns in it. It did once the
+      // street's cover was placed for its fights (a sector in lockdown, seven
+      // flashes, a 0.17 mean over a 0.06 median), which says nothing about the
+      // lane. Ghosted, the meter reads the level's own light.
       await p.call('invulnerable', true);
+      await p.call('ghost', true);
       await p.call('teleport', 0, -8);
       await p.run(0.5);
       const streetLit = (await p.stats()).lit;
@@ -477,6 +483,81 @@ const PROBES = [
       p.expect(vantage.feet[1] > 4.2, `still up there at the far end (feet y ${vantage.feet[1].toFixed(2)})`);
       const follow = await p.call('navPath', [5, 0, -3], [vantage.feet[0], vantage.feet[1], vantage.feet[2]]);
       p.expect(follow.complete, `the navmesh climbs the stair, so a hostile can follow up (${follow.length.toFixed(0)} m)`);
+    },
+  },
+  {
+    name: 'the-cover-faces-the-fights',
+    describe: "crouched behind the stack on the broker's firing line, the broker has no line to the operator, and a step out the operator has one onto him; on the catwalk over his beat, lines run both ways",
+    async run(p) {
+      // Rounds pass through and nobody perceives the operator, so the broker
+      // walks his beat undisturbed and the probe asks the level, not the alert
+      // model, what stands between them.
+      await p.call('invulnerable', true);
+      await p.call('ghost', true);
+      // The line a hostile looks along (`Enemy.sense`): from his eye to the
+      // middle of whatever the operator is, chest standing and lower crouched.
+      // Cast from the operator's end, so the first thing it meets is the cover or
+      // the broker. Another hostile's body in the way proves nothing either way.
+      const brokerLine = async () => {
+        const s = await p.stats();
+        const broker = s.enemies.find((e) => e.name === 'Broker' && !e.dead);
+        if (!broker) return { broker: null };
+        const body = [s.feet[0], s.feet[1] + Math.min(1.2, s.colliderHeight * 0.65), s.feet[2]];
+        const eye = [broker.feet[0], broker.feet[1] + 1.6, broker.feet[2]];
+        const hit = await p.call('ray', body, eye);
+        const clear = hit.eid === null || hit.eid === broker.eid;
+        return { broker, clear, walled: !clear && !s.enemies.some((e) => e.eid === hit.eid) };
+      };
+      // The line the operator's rounds take: from the shoulder pivot, which moves
+      // with where he looks, to the broker's chest.
+      const shotLine = async () => {
+        const s = await p.stats();
+        const broker = s.enemies.find((e) => e.name === 'Broker' && !e.dead);
+        if (!broker) return { broker: null };
+        const chest = [broker.feet[0], broker.feet[1] + 1.3, broker.feet[2]];
+        await p.call('lookAt', ...chest);
+        const pivot = await p.call('pivot');
+        const hit = await p.call('ray', pivot, chest);
+        return { broker, clear: hit.eid === null || hit.eid === broker.eid, range: Math.hypot(pivot[0] - chest[0], pivot[2] - chest[2]) };
+      };
+      const crouch = async () => {
+        await p.call('stance', 'crouch');
+        await p.run(0.5);
+        p.expect((await p.stats()).stance === 'crouch', 'the operator crouched');
+      };
+
+      // The stack on the firing line, on the operator's side of it, north of the beat.
+      await p.call('teleport', -2.5, -18.9);
+      await p.run(0.3);
+      await crouch();
+      let walled = 0;
+      let seen = 0;
+      for (let i = 0; i < 24; i++) {
+        const r = await brokerLine();
+        if (r.broker && r.walled) walled++;
+        if (r.broker && r.clear) seen++;
+        await p.step(POLL_FRAMES);
+      }
+      p.expect(seen === 0 && walled >= 12, `crouched behind the stack, eight seconds of the broker's beat and he never has a line to the operator (${walled} samples blocked by the level, ${seen} clear)`);
+      // Standing a step clear of it, the stack is a firing position and not a wall.
+      await p.call('stance', 'stand');
+      await p.call('teleport', -0.6, -18.9);
+      await p.run(0.5);
+      const out = await p.until('a step out from the stack, the operator has a clear shot onto the broker', 10, shotLine, (r) => r.broker !== null && r.clear);
+      if (out !== null) {
+        const r = await shotLine();
+        if (r.broker) p.expect(r.range > 10 && r.range < 30, `it is a firing line across the street, not point-blank (${r.range.toFixed(0)} m)`);
+      }
+
+      // The catwalk over the beat, crouched against its knee-high apron: what the
+      // operator can shoot from up there can see him. A waist-high guard here once
+      // hid the middle of his body from the whole street while his shoulder still
+      // cleared it (lessons doc), so this holds the reverse line down.
+      await p.call('teleport', 11.1, -34, 4.5);
+      await p.run(0.3);
+      await crouch();
+      await p.until('crouched at the apron, he has a shot onto the broker', 8, shotLine, (r) => r.broker !== null && r.clear);
+      await p.until('and the broker has a line to him: the catwalk is not one-way cover', 8, brokerLine, (r) => r.broker !== null && r.clear);
     },
   },
   {
@@ -663,7 +744,33 @@ const PROBES = [
       // Back off past the blast and hold the site from there.
       await p.walkTo('the operator clears the blast', 0, -50, 20, 1.5);
       await p.call('lookAt', 0, 1.0, -65);
-      await p.until('the charge holds until it blows', 24, () => p.objective(), (o) => o.kind === 'extract');
+      // Holding means shooting whoever goes to pull it, as a player has to: the
+      // garrison sends the two nearest, and one may already be at the depot. This
+      // probe once stood and watched, and the charge blew only because nobody got
+      // there in time; once the street's cover was placed for its fights, a
+      // reinforcement five metres off pulled it with 0.7 s left on the fuse.
+      const puller = async () => {
+        const near = (await p.stats()).enemies
+          .filter((e) => !e.dead)
+          .map((e) => ({ e, d: Math.hypot(e.feet[0], e.feet[2] + 67.6) }))
+          .filter(({ d }) => d < 6)
+          .sort((a, b) => a.d - b.d)[0];
+        return near ? near.e.feet : null;
+      };
+      for (let t = 0; t < 24; t += 0.5) {
+        if ((await p.objective()).kind === 'extract') break;
+        const at = await puller();
+        await p.call('aim', at !== null);
+        if (at) {
+          await p.call('lookAt', at[0], 1.3, at[2]);
+          await p.call('fire', 3);
+        } else {
+          await p.call('lookAt', 0, 1.0, -65);
+        }
+        await p.run(0.5);
+      }
+      await p.call('aim', false);
+      await p.until('the charge holds until it blows', 1, () => p.objective(), (o) => o.kind === 'extract');
       const blast = await p.objective();
       p.expect(blast.sinceBlast < 2, `it went off (${blast.sinceBlast.toFixed(2)}s ago)`);
       await p.step(4);
