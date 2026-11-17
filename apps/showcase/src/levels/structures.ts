@@ -3,6 +3,7 @@ import {
   Destruction,
   Navigation,
   authoredStructure,
+  type BodyHandle,
   type DestructionDeps,
   type DestructionEvents,
   type DestructionSave,
@@ -64,9 +65,25 @@ export const BREACH_HOLE = {
 /**
  * A demolition charge's cut along a structure's foot: blasts this far apart (m),
  * this big, this high over the foot, rippling out from the crater a step apart
- * (fixed ticks) each way.
+ * (fixed ticks) each way. The foot itself goes with the crater: every chunk whose
+ * middle is under `band` over the foot and within `depth` of the face's line (the
+ * wall's thickness). A blast only breaks a chunk loose, and the depot's concrete
+ * footing, broken loose, settled upright where it stood: a knee-high kerb the length
+ * of the facade, gapped or not as the crater happened to leave it, so whether the
+ * yard opened to the navmesh was down to the run's seed. It goes at once, not blast
+ * by blast: the crater's wave has shaken most of it loose before the ripple arrives.
  */
-export const DEMOLITION_CUT = { spacing: 2.5, radius: 1.25, height: 0.45, ticks: 2 } as const;
+export const DEMOLITION_CUT = { spacing: 2.5, radius: 1.25, height: 0.45, ticks: 2, band: 0.9, depth: 0.6 } as const;
+
+/**
+ * A demolished structure is felled: for `ticks` fixed steps after the charge, anything of
+ * it that is loose and still turned as it was built (within `upright` rad) is set turning
+ * at `spin` rad/s about its middle, its foot kicked out toward the charge and its top over
+ * away from it. Cut from its footing, a wall drops straight down and lands on its edge, and
+ * a rigid body balances there where brickwork would go over: the depot's lifts, and the
+ * chunks of its bottom course, stood on the facade's line as a wall of rubble.
+ */
+export const DEMOLITION_FELL = { ticks: 180, spin: 1.2, upright: (15 * Math.PI) / 180 } as const;
 
 /**
  * Each structure's fracture seed (the same boxes and seed give the same chunks),
@@ -76,6 +93,8 @@ export const DEMOLITION_CUT = { spacing: 2.5, radius: 1.25, height: 0.45, ticks:
  * At this one the jambs and lintel stand round a person-sized door.
  */
 const STRUCTURES: Readonly<Record<string, { seed: number; blastPressure?: number }>> = { depot: { seed: 11 }, breach: { seed: 13, blastPressure: 3e4 } };
+const felledAt = new THREE.Vector3();
+const felledTurn = new THREE.Quaternion();
 /** Smoke sampled along a sight line every this many metres: the smoke voxel's own size. */
 const SMOKE_STEP = 0.5;
 /** Navmesh tiles rebuilt per rendered frame, once a structure says it changed. */
@@ -96,6 +115,8 @@ export class Structures {
   private readonly byStructure = new Map<Destruction, string>();
   /** A demolition cut still rippling along a structure's foot: blasts to come, by fixed tick. */
   private cuts: Array<{ name: string; tick: number; point: THREE.Vector3; normal: THREE.Vector3 }> = [];
+  /** A demolished structure being felled until `until` (fixed tick): the way its panels go over, and those already sent. */
+  private fells: Array<{ name: string; until: number; axis: THREE.Vector3; felled: Set<BodyHandle> }> = [];
   private tick = 0;
   private slowFrames = 0;
   private disposed = false;
@@ -198,41 +219,69 @@ export class Structures {
    * A demolition charge at the foot of `name` (at `point`, `normal` out of the face
    * it sits against) goes off: the crater at `point`, then the cut, a row of small
    * blasts along the foot to both ends of the face, rippling out from the crater.
-   * A wall glued to the ground along its length stands round a crater like an arch
-   * (a blast wave loads Strain for one step, and one step breaks a handful of
-   * contacts, however hard it pushes); cut from its footing, it comes down.
-   * Returns the chunks the crater took.
+   * The foot goes with the crater (`DEMOLITION_CUT`), and what stood on it is felled,
+   * away from the charge (`DEMOLITION_FELL`). A wall glued to the ground along its
+   * length stands round a crater like an arch (a blast wave loads Strain for one
+   * step, and one step breaks a handful of contacts, however hard it pushes); cut
+   * from its footing, it comes down. Returns the chunks the crater and the cut took.
    */
   demolish(name: string, point: Vec3Like, normal: Vec3Like, radius: number): number {
     const d = this.get(name);
     if (!d) return 0;
     const n = new THREE.Vector3(normal.x, 0, normal.z).normalize();
-    const taken = d.explode(point, radius, n);
     const across = new THREE.Vector3(n.z, 0, -n.x);
-    const at = new THREE.Vector3(point.x, d.bounds.min.y + DEMOLITION_CUT.height, point.z);
+    const foot = d.bounds.min.y;
+    const at = new THREE.Vector3(point.x, foot + DEMOLITION_CUT.height, point.z);
+    const along = (c: readonly number[]): number => (c[0]! - at.x) * across.x + (c[2]! - at.z) * across.z;
     // How far the face runs each way from the crater, along the foot.
     const span = (sign: number): number => {
       let reach = 0;
-      for (const p of d.pieces) reach = Math.max(reach, sign * ((p.centroid[0] - at.x) * across.x + (p.centroid[2] - at.z) * across.z));
+      for (const p of d.pieces) reach = Math.max(reach, sign * along(p.centroid));
       return reach;
     };
+    // The foot goes first, all of it: the crater's wave shakes it loose well before the ripple
+    // gets there, and a chunk shaken loose is no longer the structure's to take.
+    const feet = d.pieces.filter((p) => p.centroid[1] - foot < DEMOLITION_CUT.band && Math.abs((p.centroid[0] - point.x) * n.x + (p.centroid[2] - point.z) * n.z) <= DEMOLITION_CUT.depth);
+    const taken = d.remove(feet.map((p) => p.id)) + d.explode(point, radius, n);
     for (const sign of [-1, 1]) {
       const reach = span(sign);
       for (let k = 1, s = DEMOLITION_CUT.spacing; s <= reach + DEMOLITION_CUT.spacing / 2; k++, s += DEMOLITION_CUT.spacing) {
         this.cuts.push({ name, tick: this.tick + k * DEMOLITION_CUT.ticks, point: at.clone().addScaledVector(across, sign * Math.min(s, reach)), normal: n });
       }
     }
+    // Turning about n × up takes a panel's top away from the charge (-n) and its foot toward it.
+    this.fells.push({ name, until: this.tick + DEMOLITION_FELL.ticks, axis: new THREE.Vector3(-n.z, 0, n.x), felled: new Set() });
     return taken;
   }
 
-  /** Once a fixed step: a demolition cut's blasts as they come due. */
+  /** Once a fixed step: a demolition cut's blasts as they come due, and the felling of what they cut. */
   fixedUpdate(): void {
     this.tick++;
+    if (this.fells.length > 0) this.fell();
     if (this.cuts.length === 0) return;
     this.cuts = this.cuts.filter((c) => {
       if (c.tick > this.tick) return true;
       this.get(c.name)?.explode(c.point, DEMOLITION_CUT.radius, c.normal);
       return false;
+    });
+  }
+
+  /** Anything of a structure being felled that is loose and still turned as built is sent over, once. */
+  private fell(): void {
+    const bodies = this.deps.physics.bodies;
+    const upright = Math.cos(DEMOLITION_FELL.upright / 2);
+    this.fells = this.fells.filter((f) => {
+      const d = this.get(f.name);
+      if (!d || this.tick > f.until) return false;
+      const { debris } = d;
+      for (let p = 0; p < d.pieces.length; p++) {
+        if (debris.state[p]! < 0) continue;
+        const body = debris.bodyOf(p);
+        if (!body || f.felled.has(body) || !bodies.pose(body, felledAt, felledTurn) || Math.abs(felledTurn.w) < upright) continue;
+        f.felled.add(body);
+        bodies.setVelocity(body, null, { x: f.axis.x * DEMOLITION_FELL.spin, y: 0, z: f.axis.z * DEMOLITION_FELL.spin });
+      }
+      return true;
     });
   }
 
@@ -282,6 +331,7 @@ export class Structures {
    */
   load(saves: Readonly<Record<string, DestructionSave>> | null): void {
     this.cuts = [];
+    this.fells = [];
     const old = this.built;
     this.built = [...this.options.boxes].map(([name, boxes]) => this.build(name, boxes, saves?.[name] ?? null));
     for (const b of old) b.release();
