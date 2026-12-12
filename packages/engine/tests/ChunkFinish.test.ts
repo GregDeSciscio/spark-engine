@@ -17,6 +17,31 @@ const Q: [number, number, number, number] = [0, 0, 0, 1];
 const wall = (x: number, finish?: string): PieceBox => ({ center: [x, 1.5, 0], quaternion: Q, halfExtents: [2, 1.5, 0.15], kind: 'wall', finish });
 
 describe('chunks finished in their building surfaces', () => {
+  it('excludes interior triangles until a gap opens and exposes both sides once', () => {
+    const { pieces, connections } = authoredStructure([wall(0)]);
+    const mesh = new ChunkMesh(pieces, 3, connections);
+    const g = mesh.mesh.geometry;
+    const initial = g.drawRange.count;
+    expect(initial).toBeGreaterThan(0);
+    expect(initial).toBeLessThan(g.getAttribute('position').count);
+    mesh.setVisible(0, false);
+    const opened = g.drawRange.count;
+    expect(opened).toBeGreaterThan(initial);
+    mesh.setVisible(0, false);
+    expect(g.drawRange.count).toBe(opened);
+    for (const p of pieces) mesh.setVisible(p.id, false);
+    expect(new Set(g.index!.array).size).toBe(g.getAttribute('position').count);
+    mesh.dispose();
+  });
+
+  it('preserves volume and material density across fracture patterns', () => {
+    for (const [material, density] of [['brick',1800],['wood',610],['glass',2500],['steel',7800],['plaster',850],['concrete',2400]] as const) {
+      const { pieces } = authoredStructure([{ ...wall(0), material }]);
+      expect(pieces.reduce((s,p) => s+p.volume,0)).toBeCloseTo(3.6, 5);
+      expect(pieces.reduce((s,p) => s+p.mass,0)).toBeCloseTo(3.6*density, 3);
+    }
+  });
+
   it('leaves a structure with no finish exactly as it was: one material, the same colours', () => {
     const pieces = buildBuilding().pieces;
     const a = new ChunkMesh(pieces, 3);

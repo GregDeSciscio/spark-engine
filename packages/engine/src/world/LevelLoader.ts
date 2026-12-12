@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu';
 import type { AssetManager } from '../assets/AssetManager';
 import { COLLISION_PREFIX, type ModelAsset } from '../assets/ModelAsset';
 import type { Disposable } from '../core/Disposable';
+import { materialName } from '../destruction/core/materials';
 import type { PieceBox } from '../destruction/core/authored';
 import { Logger } from '../core/Logger';
 import { Renderable, Transform } from '../ecs/components/Transform';
@@ -178,7 +179,7 @@ export function parseLevelNodes(nodes: readonly LevelNode[]): LevelEntityDescrip
           kind: 'destructible',
           node,
           structure: asString(s.structure) ?? 'default',
-          box: { center: [...node.position], quaternion: [...node.quaternion], halfExtents, kind, cell, density, finish, paint: node.paint },
+          box: { center: [...node.position], quaternion: [...node.quaternion], halfExtents, kind, cell, density, material: materialName(s.material), finish, paint: node.paint },
         });
         break;
       }

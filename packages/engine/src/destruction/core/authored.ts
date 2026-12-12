@@ -1,3 +1,4 @@
+import { profile, type DestructionMaterial } from './materials';
 import { findConnections, type Connection } from './connections';
 import { fractureRect } from './fracture';
 import { rng, type V3 } from './math';
@@ -20,7 +21,9 @@ export interface PieceBox {
   readonly kind: PieceKind;
   /** Target chunk size (m). Default: walls 0.8, slabs 1.4, columns half their length. */
   readonly cell?: number | undefined;
-  /** kg/m³. Default 2400 (concrete). */
+  /** Structural material, independent of the painted finish. Defaults to concrete. */
+  readonly material?: DestructionMaterial | undefined;
+  /** Override the material density in kg/m³. */
   readonly density?: number | undefined;
   /** What its chunks' painted faces are finished in (`Piece.finish`): the box's surface, from its material name or `spark.surface`. */
   readonly finish?: string | undefined;
@@ -54,6 +57,32 @@ function rotate(q: readonly [number, number, number, number], v: V3): V3 {
 const dot = (a: V3, b: V3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
+/** Staggered courses for masonry, long grain for wood, fine cells for glass. */
+function materialCells(w: number, h: number, cell: number, material: DestructionMaterial | undefined, random: () => number) {
+  if (!Number.isFinite(cell) || cell <= 0) throw new Error('Fracture cell size must be positive and finite');
+  if (material === 'brick') {
+    const rows = Math.max(1, Math.round(h / (cell * 0.5)));
+    const width = w / Math.max(1, Math.round(w / cell));
+    const cells: [number, number][][] = [];
+    for (let j = 0; j < rows; j++) {
+      const y = h * j / rows;
+      const top = h * (j + 1) / rows;
+      for (let x = 0; x < w - 1e-6;) {
+        const end = Math.min(w, x + (j % 2 && x === 0 ? width / 2 : width));
+        cells.push([[x, y], [end, y], [end, top], [x, top]]);
+        x = end;
+      }
+    }
+    return cells;
+  }
+  if (material === 'wood') {
+    const sx = w >= h ? 2.25 : 0.48;
+    const sy = w >= h ? 0.48 : 2.25;
+    return fractureRect(w / sx, h / sy, cell, random, 0.55).map((poly) => poly.map(([x, y]): [number, number] => [x * sx, y * sy]));
+  }
+  return fractureRect(w, h, material === 'glass' ? cell * 0.55 : cell, random);
+}
+
 /** Fracture authored boxes into a structure's chunks, ids `firstId..`, one element per box. */
 export function fractureBoxes(boxes: readonly PieceBox[], options: AuthoredOptions = {}, firstId = 0): Piece[] {
   const random = rng(options.seed ?? 1);
@@ -80,8 +109,9 @@ export function fractureBoxes(boxes: readonly PieceBox[], options: AuthoredOptio
     let minus: Surface = box.kind === 'column' ? 'inner' : 'outer';
     let plus: Surface = minus;
     if (box.kind === 'slab') [minus, plus] = n[1] >= 0 ? ['ceiling', 'floor'] : ['floor', 'ceiling'];
-    for (const poly of fractureRect(w, h, cell, random)) {
-      const piece = prism({ id: firstId + pieces.length, element, kind: box.kind, poly, frame: { origin, u, v }, thickness: t, width: w, height: h, minus, plus, density: box.density ?? 2400 });
+    for (const poly of materialCells(w, h, cell, box.material, random)) {
+      const piece = prism({ id: firstId + pieces.length, element, kind: box.kind, poly, frame: { origin, u, v }, thickness: t, width: w, height: h, minus, plus, density: box.density ?? profile(box).density });
+      if (box.material) piece.material = box.material;
       if (box.finish !== undefined) piece.finish = box.finish;
       if (box.paint !== undefined) piece.paint = box.paint;
       pieces.push(piece);

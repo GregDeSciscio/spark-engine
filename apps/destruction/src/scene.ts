@@ -15,7 +15,7 @@ import {
   type SceneInstance,
   type SmokeKind,
 } from '@spark/engine';
-import { buildArena } from './arena';
+import { buildArena, SAMPLE_MATERIALS, sampleX } from './arena';
 import { Hud } from './hud';
 import { SOUNDS } from './sounds';
 
@@ -45,6 +45,7 @@ export interface SandboxOptions {
   strain: 'worker' | 'inline';
   /** Add the eight-storey tower (on unless `?tower=0`). */
   tower?: boolean | undefined;
+  materials?: boolean | undefined;
   /** Is the engine's stats panel showing? The HUD shows its counters with it. Default: always. */
   statsShown?: (() => boolean) | undefined;
 }
@@ -132,12 +133,25 @@ export function sandboxScene(options: SandboxOptions, onApi: (api: SandboxApi) =
       spawned.push(ground);
 
       // ---- the arena: one destructible structure -------------------------------------------
-      const arena = buildArena({ tower: options.tower === true });
+      const arena = buildArena({ tower: options.tower === true, materials: options.materials === true });
       const { pieces } = arena;
       const destruction = new Destruction(ctx, { pieces, connections: findConnections(pieces) }, { worker: options.strain === 'worker', sounds: SOUNDS });
       scene.add(destruction.object);
       for (const system of destruction.systems()) bag.add(entities.addSystem(system));
       bag.add(destruction);
+      const workLight = options.materials ? new THREE.PointLight(0x75caff, 0, 7) : null;
+      if (workLight) {
+        workLight.position.set(sampleX(SAMPLE_MATERIALS.indexOf('steel')) + 0.9, 2.5, -20.2);
+        scene.add(workLight);
+        bag.add(() => workLight.dispose());
+      }
+      if (options.materials) {
+        SAMPLE_MATERIALS.forEach((material, i) => {
+          const marker = entities.create([Transform, { x: sampleX(i), y: 3.55, z: -19 }]);
+          spawned.push(marker);
+          ctx.ui.labels.attach(marker, { kind: 'text', text: material.toUpperCase(), offsetY: 0, scaleWithDistance: false, maxDistance: 26 });
+        });
+      }
       const groupOf = (p: number): string => arena.groups.find((g) => p >= g.first && p < g.first + g.count)?.name ?? '?';
 
       // ---- the slung container: an ordinary entity body, hung from the bridge deck ----------
@@ -187,7 +201,7 @@ export function sandboxScene(options: SandboxOptions, onApi: (api: SandboxApi) =
           return;
         }
         if (weapon === 'rifle') {
-          Destruction.of(entities, hit.eid)?.damage(hit.part, 1, dir);
+          Destruction.of(entities, hit.eid)?.damage(hit.part, 1, dir, point);
           return;
         }
         destruction.explode(point.addScaledVector(normal, -0.2), WEAPONS[weapon].radius, normal);
@@ -227,7 +241,8 @@ export function sandboxScene(options: SandboxOptions, onApi: (api: SandboxApi) =
         view.pitch = Math.asin(tmp.y);
         view.yaw = Math.atan2(-tmp.x, -tmp.z);
       };
-      setView(new THREE.Vector3(-4, 9, -30), new THREE.Vector3(-1, 4, 0));
+      if (options.materials) setView(new THREE.Vector3(0, 3.3, -31), new THREE.Vector3(0, 1.5, -19));
+      else setView(new THREE.Vector3(-4, 9, -30), new THREE.Vector3(-1, 4, 0));
       const euler = new THREE.Euler(0, 0, 0, 'YXZ');
       const move = new THREE.Vector3();
 
@@ -238,9 +253,9 @@ export function sandboxScene(options: SandboxOptions, onApi: (api: SandboxApi) =
         weapon,
       });
       ctx.renderer.canvas.style.cursor = 'crosshair';
-      const hud = new Hud(ctx.renderer.canvas.parentElement ?? document.body);
+      const hud = new Hud(ctx.renderer.canvas.parentElement ?? document.body, options.materials);
       bag.add(hud);
-      let hudTimer = 0;
+      let hudTimer = 1;
 
       const v = { x: 0, y: 0, z: 0 };
       onApi({
@@ -305,6 +320,18 @@ export function sandboxScene(options: SandboxOptions, onApi: (api: SandboxApi) =
           if (input.wasPressed('Digit3')) weapon = 'charge';
           if (input.wasPressed('Digit4')) weapon = 'smoke';
           if (input.wasPressed('Digit5')) weapon = 'gas';
+          if (workLight && input.wasPressed('KeyL')) workLight.intensity = workLight.intensity ? 0 : 9;
+          if (options.materials && input.wasPressed('KeyB')) {
+            const x = sampleX(SAMPLE_MATERIALS.indexOf('steel'));
+            setView(new THREE.Vector3(x + 1.45, 1.95, -21.6), new THREE.Vector3(x, 1.55, -19));
+            const dir = new THREE.Vector3(0, 0, 1);
+            const hit = physics.raycast({ x, y: 1.55, z: -21 }, dir, 3);
+            if (hit?.eid === destruction.entity) destruction.damage(hit.part, 1, dir, hit.point);
+          }
+          if (options.materials && input.wasPressed('KeyT')) {
+            setView(new THREE.Vector3(0, 3.3, -31), new THREE.Vector3(0, 1.5, -19));
+            for (let i = 0; i < SAMPLE_MATERIALS.length; i++) destruction.explode({ x: sampleX(i), y: 1.55, z: -19 }, 0.72, { x: 0, y: 0, z: -1 });
+          }
           if (input.wasPressed('KeyH')) destruction.heatView(!destruction.heat);
           if (input.wasPressed('KeyR')) location.reload();
         },

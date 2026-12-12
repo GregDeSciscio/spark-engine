@@ -284,6 +284,38 @@ describe('gradual destruction (hinges)', () => {
     w.dispose();
   });
 
+  it('subdivides a single occupied cell on impact, preserving mixed masses', async () => {
+    const pieces = [box(0, [0, 4, 0], [0.5, 4.25, 1]), box(1, [0.5, 4, 0], [1, 4.25, 1])];
+    pieces[0]!.mass = 75;
+    pieces[1]!.mass = 975;
+    const w = await world(pieces);
+    const { debris, physics } = w;
+    debris.detach([0, 1]);
+    expect(physics.bodies.mass(debris.bodyOf(0)!)).toBeCloseTo(1050, 2);
+    let events = 0;
+    debris.onShatter = (ids) => {
+      events++;
+      expect(new Set(ids.map((id) => debris.bodyOf(id))).size).toBe(2);
+    };
+    for (let i = 0; i < 90 && !events; i++) steps(w, 1);
+    expect(events).toBe(1);
+    expect(debris.counters.refined).toBe(1);
+    for (const p of pieces) expect(physics.bodies.mass(debris.bodyOf(p.id)!)).toBeCloseTo(p.mass, 2);
+    w.dispose();
+  });
+
+  it('reports a landing without a phantom shatter when the budget is full', async () => {
+    const w = await world([box(0, [0, 4, 0], [0.5, 4.25, 1]), box(1, [0.5, 4, 0], [1, 4.25, 1])], 6, { maxBodies: 1 });
+    w.debris.detach([0, 1]);
+    let lands = 0;
+    w.debris.onLand = () => lands++;
+    steps(w, 80);
+    expect(w.debris.counters.constrained).toBeGreaterThan(0);
+    expect(w.debris.counters.shattered).toBe(0);
+    expect(lands).toBeGreaterThan(0);
+    w.dispose();
+  });
+
   it('a wall that lands hard still standing as built is crushed; a slab that lands hard shatters', async () => {
     // A storey-high wall of four chunks (two rows of two) and a slab of two, side by side, three metres up.
     const w = await world([
@@ -336,6 +368,27 @@ describe('gradual destruction (hinges)', () => {
     expect(lands[0]!.y).toBeLessThan(0.6);
     expect(lands[0]!.mass).toBeGreaterThan(1000);
     w.dispose();
+  });
+
+  it('resumes a multi-step fracture after a JSON checkpoint without reporting the impact twice', async () => {
+    const pieces: Piece[] = [];
+    for (let x = 0; x < 10; x++) for (let z = 0; z < 10; z++) pieces.push(box(pieces.length, [x, 5, z], [x + 1, 5.3, z + 1]));
+    const w = await world(pieces);
+    w.debris.detach(pieces.map((p) => p.id));
+    for (let i = 0; i < 120 && !w.debris.counters.shattered; i++) steps(w, 1);
+    const snapshot = w.debris.save();
+    expect(snapshot.breaks?.[0]?.started).toBe(true);
+    w.dispose();
+
+    const restored = await world(pieces);
+    restored.debris.load(JSON.parse(JSON.stringify(snapshot)));
+    const { debris } = restored;
+    expect(debris.save().breaks).toEqual(snapshot.breaks);
+    steps(restored, 1);
+    expect(debris.save().bodies.length).toBeGreaterThan(snapshot.bodies.length);
+    expect(debris.save().breaks).toHaveLength(0);
+    expect(debris.counters.shattered).toBe(0);
+    restored.dispose();
   });
 
   it('a slab that lands hard shatters into clusters over a few steps, every chunk still accounted for', async () => {

@@ -155,6 +155,18 @@ describe('saving and restoring a destroyed structure', () => {
     b.dispose();
   }, 60_000);
 
+  it('restores cuts between standing pieces even when no chunk has disappeared yet', async () => {
+    const w = await world();
+    const d = w.d;
+    const p = d.pieces.find((piece) => piece.kind === 'slab')!.id;
+    const broken = d.connections.filter((c) => c.a === p || c.b === p).map((c) => c.id);
+    expect(broken.length).toBeGreaterThan(0);
+    d.restore({ ...d.save(), broken });
+    w.frames(12);
+    expect(d.debris.state[p]).not.toBe(STANDING);
+    w.dispose();
+  });
+
   it('a save of nothing restores nothing, and only onto a structure built afresh', async () => {
     const a = await world();
     const empty = a.d.save();

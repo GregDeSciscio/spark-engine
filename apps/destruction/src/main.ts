@@ -20,7 +20,7 @@ async function main(): Promise<void> {
     api.backend = engine.renderer.capabilities.backend;
     const strain = params.get('strain') === 'inline' ? 'inline' : 'worker';
     const statsShown = (): boolean => engine.stats?.isVisible ?? false;
-    await engine.loadScene(sandboxScene({ strain, tower: params.get('tower') !== '0', statsShown }, (game) => (api.game = game)));
+    await engine.loadScene(sandboxScene({ strain, tower: params.get('tower') !== '0' && !params.has('materials'), materials: params.has('materials'), statsShown }, (game) => (api.game = game)));
     engine.start();
     api.ready = true;
   } catch (error) {

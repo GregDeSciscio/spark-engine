@@ -16,6 +16,8 @@ export interface StrainHost {
   /** Where the solve runs now. A worker host that lost its worker answers `inline` from then on. */
   readonly mode: 'worker' | 'inline';
   init(data: StructureData, done: (info: StrainInit) => void): void;
+  weaken(node: number, damage: number): void;
+  sever(contacts: readonly number[]): void;
   remove(nodes: readonly number[]): void;
   /** Standing loads (zero clears one). */
   load(loads: readonly NodeLoad[]): void;
@@ -30,6 +32,14 @@ export class InlineStrainHost implements StrainHost {
 
   init(data: StructureData, done: (info: StrainInit) => void): void {
     done(this.runner.init(data));
+  }
+
+  weaken(node: number, damage: number): void {
+    this.runner.weaken(node, damage);
+  }
+
+  sever(contacts: readonly number[]): void {
+    this.runner.sever(contacts);
   }
 
   remove(nodes: readonly number[]): void {
@@ -140,22 +150,22 @@ export class StrainWorkerPool {
 
 /**
  * A structure's solve on its physics world's shared worker (`StrainWorkerPool`).
- * If the worker fails, the host falls back to solving inline: it replays
- * every request so far into a main-thread runner (the solver is
- * deterministic, so it reaches the same state) and answers whatever was still
- * waiting. A caller that keeps one step in flight never waits forever.
+ * Recovery rebuilds the acknowledged topology and replays outstanding messages inline.
  */
 export class WorkerStrainHost implements StrainHost {
   private readonly pool: StrainWorkerPool;
   private readonly id: number;
   /** The main-thread runner, once the worker has failed. */
   private fallback: StrainRunner | null = null;
-  /** Every request sent to the worker, in order, for a replay if it fails. */
+  // Acknowledged topology and current loads form a bounded recovery snapshot.
+  // Only messages since the last reply must be replayed, including pending impulses.
+  private initial: StructureData | null = null;
+  private readonly removed = new Set<number>();
+  private readonly damaged = new Map<number, number>();
+  private readonly severed = new Set<number>();
+  private readonly loads = new Map<number, NodeLoad>();
   private readonly sent: StrainRequest[] = [];
-  /** Callbacks for requests still waiting for an answer, oldest first. */
   private readonly waiting: Array<(reply: StrainReply) => void> = [];
-  /** Answers the worker has delivered. */
-  private delivered = 0;
   private disposed = false;
   /** Called once if the worker fails and the solve moves to the main thread (for one of the structures sharing it). */
   onFallback: ((reason: string) => void) | null = null;
@@ -174,6 +184,14 @@ export class WorkerStrainHost implements StrainHost {
     this.send({ type: 'init', data }, (r) => {
       if (r.type === 'init') done(r.info);
     });
+  }
+
+  weaken(node: number, damage: number): void {
+    this.send({ type: 'weaken', node, damage });
+  }
+
+  sever(contacts: readonly number[]): void {
+    this.send({ type: 'sever', contacts: [...contacts] });
   }
 
   remove(nodes: readonly number[]): void {
@@ -206,7 +224,25 @@ export class WorkerStrainHost implements StrainHost {
   /** @internal An answer from the worker, for the oldest request still waiting. */
   deliver(reply: StrainReply): void {
     if (this.disposed || this.fallback) return;
-    this.delivered++;
+    while (this.sent.length) {
+      const msg = this.sent.shift()!;
+      if (msg.type === 'init') {
+        this.initial = msg.data;
+        break;
+      }
+      if (msg.type === 'step') break;
+      if (msg.type === 'remove') for (const n of msg.nodes) this.removed.add(n);
+      if (msg.type === 'weaken') this.damaged.set(msg.node, Math.max(msg.damage, this.damaged.get(msg.node) ?? 0));
+      if (msg.type === 'sever') for (const c of msg.contacts) this.severed.add(c);
+      if (msg.type === 'load') for (const l of msg.loads) {
+        if (l.fx || l.fy || l.fz) this.loads.set(l.node, l);
+        else this.loads.delete(l.node);
+      }
+    }
+    if (reply.type === 'step') {
+      for (const c of reply.step.broken) this.severed.add(c);
+      for (const group of reply.step.detached) for (const n of group) this.removed.add(n);
+    }
     this.waiting.shift()?.(reply);
   }
 
@@ -215,11 +251,16 @@ export class WorkerStrainHost implements StrainHost {
     if (this.fallback || this.disposed) return;
     const runner = new StrainRunner();
     this.fallback = runner;
-    let answers = 0;
+    if (this.initial) {
+      runner.init(this.initial);
+      runner.remove([...this.removed]);
+      runner.sever([...this.severed]);
+      for (const [node, damage] of this.damaged) runner.weaken(node, damage);
+      runner.load([...this.loads.values()]);
+    }
     for (const msg of this.sent) {
       const r = runner.handle(msg);
-      // Answers the worker already gave were acted on; the rest go to whoever is still waiting.
-      if (r && answers++ >= this.delivered) this.waiting.shift()?.(r);
+      if (r) this.waiting.shift()?.(r);
     }
     this.sent.length = 0;
     this.waiting.length = 0;
@@ -230,6 +271,11 @@ export class WorkerStrainHost implements StrainHost {
     if (this.disposed) return;
     this.disposed = true;
     this.pool.leave(this.id);
+    this.initial = null;
+    this.removed.clear();
+    this.severed.clear();
+    this.damaged.clear();
+    this.loads.clear();
     this.sent.length = 0;
     this.waiting.length = 0;
   }

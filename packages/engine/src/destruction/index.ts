@@ -44,11 +44,12 @@ export { ChunkMesh, CHUNK_PALETTE, pieceGeometry } from './ChunkMesh';
 export { Rebar } from './Rebar';
 export { DestructionFx, type FxDeps, type Heard } from './DestructionFx';
 export { GravelField } from './Gravel';
-export { SmokeSystem, type SmokeKind } from './Smoke';
+export { SmokeSystem, type SmokeBox, type SmokeKind } from './Smoke';
 export { InlineStrainHost, StrainWorkerPool, WorkerStrainHost, type StrainHost } from './strain/StrainHost';
 export { StrainRunner, type StrainAnswer, type StrainEnvelope, type StrainInit, type StrainReply, type StrainRequest, type StrainStep } from './strain/StrainRunner';
 
 // The engine-agnostic core: fracture, contacts, the strain solve. Plain typed arrays, no three, no Rapier.
+export { DESTRUCTION_MATERIALS, type DestructionMaterial } from './core/materials';
 export { prism, type Face as PieceFace, type Frame as PieceFrame, type Piece, type PieceKind, type PrismSpec, type Surface as PieceSurface } from './core/pieces';
 export { findConnections, GROUND, type Connection, type ConnectionOptions } from './core/connections';
 export { buildStructure, type StructureData } from './core/structure';

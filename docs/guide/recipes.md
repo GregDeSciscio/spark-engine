@@ -81,7 +81,7 @@ Reinforcements are built dormant at load and deployed with a pose, never instant
 
 `apps/slice` (`pnpm dev:slice`) is the reference: its `src/scene.ts` does each of these, and `tools/probe.mjs` checks them. The showcase's street does them in a mission (`apps/showcase/src/levels/structures.ts`, `docs/design/destruction-in-missions.md`), with a breach charge, a facade the objective brings down, and smoke that blinds.
 
-1. **Buildings from the level.** In Blender, give each box of a building `spark.type = destructible`, `spark.structure = <name>` and `spark.piece = wall | slab | column` (`tools/level-authoring/yard.py`). Boxes glue where their faces meet, so snap them; give them no `COL_` twin. A box's material name, or `spark.surface`, picks the surface its chunks wear (`brick`, `concrete`, `metal` with the material's colour), as `SurfaceLibrary` names them; anything else gets the structure's own paint. After `LevelLoader.load`, build one structure per name:
+1. **Buildings from the level.** In Blender, give each box of a building `spark.type = destructible`, `spark.structure = <name>` and `spark.piece = wall | slab | column` (`tools/level-authoring/yard.py`). Boxes glue where their faces meet, so snap them; give them no `COL_` twin. A box's material name, or `spark.surface`, picks the surface its chunks wear (`brick`, `concrete`, `metal` with the material's colour), as `SurfaceLibrary` names them; anything else gets the structure's own paint. Set `spark.material` on the box to choose structural behaviour independently of that finish. The available profiles are `concrete` (default), `brick`, `wood`, `glass`, `steel` and `plaster`. In code use `PieceBox.material`. Changing the material can change the chunk layout, so generate fresh checkpoints after changing it. Pass the same array of static world boxes to each structure as `smokeBoxes` so smoke respects the room as well as nearby structures. After `LevelLoader.load`, build one structure per name:
 
    ```ts
    for (const [name, boxes] of level.destructibles) {
@@ -103,11 +103,15 @@ Reinforcements are built dormant at load and deployed with a pose, never instant
      addStaticBoxes(soup, min, max);
      for (const d of Destruction.all(entities)) d.navGeometry(soup, min, max);
    }, bounds);
-   d.events.on('reshape', ({ min, max }) => nav.invalidate(min, max));
+   d.events.on('reshape', (change) => {
+     for (const box of change.regions ?? [change]) nav.invalidate(box.min, box.max);
+   });
    // each frame:
    nav.update(1); // a tile costs a few ms; agents repath on their own cadence
    ```
-5. **Checkpoints.** `d.save()` is plain data. To load, build each structure afresh from the same pieces and `restore()` it, then dispose the old ones. That order keeps what they share, and rebuilding the effects took 3 s. Keep the navmesh and `invalidate` each structure's bounds; rebuilding it whole took 0.3 s.
+5. **Checkpoints.** `d.save()` is plain data. It includes broken connections, partial damage, dents and pending detachments and splits. Loose pieces keep their poses and velocities. Smoke, dust, gravel, GPU fragments and hinge motion are transient.
+
+   Pass the world-space impact point as the fourth argument to `d.damage(part, hits, direction, point)` for a chip at the contact. Each chunk retains its last four chips and its largest burn in local coordinates. A steel plate bends across its connected sheet, updates its collision hull and informs navigation. Checkpoints store the displaced corners, so loading restores both the skin and the collision shape. Use `spark.material = steel` to opt in. A painted metal finish alone keeps the original structural behaviour. To load, build each structure afresh from the same pieces and `restore()` it, then dispose the old ones. That order keeps what they share, and rebuilding the effects took 3 s. Keep the navmesh and `invalidate` each structure's bounds; rebuilding it whole took 0.3 s.
 
 Read `docs/decisions/ADR-011-destruction-subsystem.md` for the worker (bundling, CSP, the fallback), `docs/architecture/lessons-from-destruction.md` for what the sandbox and the slice taught, and `docs/design/destruction-game-readiness.md` for what is still open.
 

@@ -121,6 +121,7 @@ interface EmitterUniforms {
   rotation: THREE.UniformNode<'vec4', THREE.Vector4>;
   direction: THREE.UniformNode<'vec3', THREE.Vector3>;
   wind: THREE.UniformNode<'vec3', THREE.Vector3>;
+  floorY: THREE.UniformNode<'float', number>;
   gravity: THREE.UniformNode<'float', number>;
   drag: THREE.UniformNode<'float', number>;
   spread: THREE.UniformNode<'float', number>;
@@ -258,8 +259,10 @@ export class ParticleSystem implements System {
    * axis) along `direction`, and queue `count` spawns. The one-liner for
    * muzzle flashes, impacts and hits. `direction` need not be unit length.
    */
-  burstAt(eid: Entity, position: { x: number; y: number; z: number }, direction: { x: number; y: number; z: number }, count: number): void {
-    if (!this.emitters.has(eid)) return;
+  burstAt(eid: Entity, position: { x: number; y: number; z: number }, direction: { x: number; y: number; z: number }, count: number, floorY = 0): void {
+    const runtime = this.emitters.get(eid);
+    if (!runtime) return;
+    runtime.uniforms.floorY.value = floorY;
     const t = this.world.store(Transform);
     _aim.set(direction.x, direction.y, direction.z);
     if (_aim.lengthSq() < 1e-12) _aim.set(0, 1, 0);
@@ -490,6 +493,7 @@ export class ParticleSystem implements System {
       rotation: uniform(new THREE.Vector4(0, 0, 0, 1)),
       direction: uniform(dir),
       wind: uniform(new THREE.Vector3(desc.wind[0], desc.wind[1], desc.wind[2])),
+      floorY: uniform(0),
       gravity: uniform(desc.gravity),
       drag: uniform(desc.drag),
       spread: uniform(desc.spread),
@@ -605,7 +609,8 @@ export class ParticleSystem implements System {
       positionBuffer.element(i).assign(position);
       velocityBuffer.element(i).assign(velocity);
       lifeBuffer.element(i).assign(vec2(age, lifetime));
-      attr.assign(vec4(size, spin, generation, roll));
+      // Mesh particles do not use sprite roll. Keep the support height in that slot.
+      attr.assign(vec4(size, spin, generation, desc.render.kind === 'mesh' && desc.render.bounce ? u.floorY : roll));
     };
 
     const computeInit = Fn(() => {
@@ -644,6 +649,17 @@ export class ParticleSystem implements System {
             velocity.assign(mix(velocity, u.wind, k));
           }
           position.addAssign(velocity.mul(dt));
+          if (desc.render.kind === 'mesh' && desc.render.bounce) {
+            const { restitution, friction } = desc.render.bounce;
+            const attr = attrBuffer.element(i);
+            const plane = attr.w.add(attr.x.mul(0.28));
+            If(position.y.lessThan(plane).and(velocity.y.lessThan(0)), () => {
+              position.y.assign(plane);
+              velocity.y.assign(select(velocity.y.lessThan(-0.85), velocity.y.mul(-restitution), float(0)));
+              velocity.x.mulAssign(1 - friction);
+              velocity.z.mulAssign(1 - friction);
+            });
+          }
           if (desc.wrap) {
             const rel = position.sub(u.origin);
             const wrapped = rel.sub(u.wrapSize.mul(floor(rel.div(u.wrapSize).add(0.5))));

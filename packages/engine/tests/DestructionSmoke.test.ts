@@ -62,6 +62,37 @@ describe('dynamic smoke', () => {
       box(5, [-2, 0.3, 2], [2, 3, 2.3]), // north
     ]);
 
+  it('grows the same volume at 30, 60 and 144 Hz and stops at a static partition', async () => {
+    const counts = [];
+    for (const hz of [30, 60, 144]) {
+      const w = await standing([]);
+      const smoke = new SmokeSystem(w.debris, [], [{ position: [1,3,0], halfExtents: [0.12,8,10], quaternion: [0,0,0,1] }]);
+      smoke.spawn('gas', new THREE.Vector3(0, 1, 0));
+      for (let i = 0; i < hz / 2; i++) smoke.advance(1 / hz);
+      counts.push(smoke.voxels);
+      expect(smoke.voxels).toBeGreaterThan(1000);
+      expect(smoke.densityAt('gas', new THREE.Vector3(1.5,1,0))).toBe(0);
+      smoke.dispose();
+      w.dispose();
+    }
+    expect(new Set(counts).size).toBe(1);
+  });
+
+  it('respects another building and follows its removal', async () => {
+    const w = await sealed();
+    const other = new SmokeSystem(w.debris, []);
+    other.spawn('smoke', new THREE.Vector3(0, 1.5, 0));
+    run(other, 2);
+    const outside = new THREE.Vector3(2.7, 1.5, 0);
+    expect(other.densityAt('smoke', outside)).toBe(0);
+    w.debris.remove(3);
+    w.smoke.markDirty();
+    run(other, 2);
+    expect(other.densityAt('smoke', outside)).toBeGreaterThan(0);
+    other.dispose();
+    w.dispose();
+  });
+
   it('stays inside a sealed room', async () => {
     const w = await sealed();
     w.smoke.spawn('smoke', new THREE.Vector3(0, 1.5, 0));

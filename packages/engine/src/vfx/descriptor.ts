@@ -67,6 +67,8 @@ export interface MeshRenderDescriptor {
   readonly material: THREE.NodeMaterial;
   /** `velocity`: local +Y follows the particle velocity. `none`: world-axis aligned. */
   readonly align: 'none' | 'velocity';
+  /** A world-space floor sampled at birth. Each mesh keeps its own plane across emitter reuse. */
+  readonly bounce?: { readonly restitution: number; readonly friction: number };
 }
 
 export type RenderDescriptor = SpriteRenderDescriptor | MeshRenderDescriptor;
@@ -243,6 +245,13 @@ export function resolveEmitterDescriptor(input: ParticleEmitterDescriptorInput =
   assertRange('speed', desc.speed, -Infinity);
   assertFinite('spread', desc.spread);
   if (desc.spread < 0 || desc.spread > 1) throw new Error('ParticleEmitter: spread must be in [0, 1]');
+  if (desc.render.kind === 'mesh' && desc.render.bounce) {
+    if (desc.space !== 'world' || desc.wrap) throw new Error('ParticleEmitter: floor bounce requires world space without wrapping');
+    for (const [key, value] of Object.entries(desc.render.bounce)) {
+      assertFinite(key, value);
+      if (value < 0 || value > 1) throw new Error('ParticleEmitter: ' + key + ' must be in [0, 1]');
+    }
+  }
   assertFinite('gravity', desc.gravity);
   assertFinite('drag', desc.drag);
   if (desc.drag < 0) throw new Error('ParticleEmitter: drag must be >= 0');

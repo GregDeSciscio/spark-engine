@@ -1,3 +1,4 @@
+import type { Piece } from './core/pieces';
 import * as THREE from 'three/webgpu';
 import type { Connection } from './core/connections';
 import { rng } from './core/math';
@@ -60,7 +61,7 @@ export class Rebar {
   private next = 0;
   private used = 0;
 
-  constructor(connections: readonly Connection[], seed = 7) {
+  constructor(connections: readonly Connection[], seed = 7, private readonly pieces?: readonly Piece[]) {
     this.connections = connections;
     this.random = rng(seed);
     const geometry = barGeometry();
@@ -82,6 +83,7 @@ export class Rebar {
       this.done.add(c);
       const k = this.connections[c]!;
       if (k.b < 0 || k.area < 0.03) continue; // ground contacts and slivers have none
+      if (this.pieces && [k.a, k.b].some((p) => (this.pieces![p]!.material ?? 'concrete') !== 'concrete')) continue;
       const n = Math.min(4, Math.max(1, Math.round(k.area * 10)));
       // The patch's extent along its own axes, to keep the bars inside it.
       let u0 = Infinity;

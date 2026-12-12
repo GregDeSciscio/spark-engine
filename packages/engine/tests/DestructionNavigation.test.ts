@@ -34,7 +34,7 @@ async function rig() {
   const reshapes: Array<DestructionEvents['reshape']> = [];
   d.events.on('reshape', (r) => {
     reshapes.push(r);
-    nav.invalidate(r.min, r.max);
+    for (const box of r.regions ?? [r]) nav.invalidate(box.min, box.max);
   });
   return {
     entities,
@@ -72,6 +72,21 @@ function walk(nav: Navigation, a: Vec3Like, b: Vec3Like): number {
 describe('a navmesh around a structure that changes', () => {
   beforeAll(async () => {
     await Promise.all([initRapier(), initNavigation()]);
+  });
+
+  it('reports separate regions immediately when a checkpoint removes opposite corners', async () => {
+    const r = await rig();
+    const pieces = [...r.d.pieces].sort((a, b) => a.centroid[0] - b.centroid[0]);
+    const save = r.d.save();
+    save.debris.gone = [pieces[0]!.id, pieces[pieces.length - 1]!.id];
+    r.d.restore(save);
+    expect(r.reshapes).toHaveLength(1);
+    const change = r.reshapes[0]!;
+    expect(change.regions).toHaveLength(2);
+    expect(change.min.x).toBeLessThan(0);
+    expect(change.max.x).toBeGreaterThan(0);
+    expect(change.regions!.every((box) => box.max.x < 0 || box.min.x > 0)).toBe(true);
+    r.dispose();
   });
 
   it('opens a way through a wall that was blown out, once the tiles it reached are rebuilt', async () => {

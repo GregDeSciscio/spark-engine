@@ -3,6 +3,7 @@ import { Random } from '../src/core/Random';
 import { Transform } from '../src/ecs/components/Transform';
 import { EntityWorld } from '../src/ecs/EntityWorld';
 import { SharedBudget, budgetsOf, type BudgetMember } from '../src/destruction/Budget';
+import { authoredStructure } from '../src/destruction/core/authored';
 import { buildBuilding } from '../src/destruction/core/building';
 import { findConnections } from '../src/destruction/core/connections';
 import { buildStructure } from '../src/destruction/core/structure';
@@ -57,6 +58,69 @@ describe('SharedBudget', () => {
 describe('two structures in one physics world', () => {
   beforeAll(async () => {
     await initRapier();
+  });
+
+  it.each([false, true])('transfers a fast impact to another structure between load samples (source first = %s)', async (sourceFirst) => {
+    const entities = new EntityWorld({ capacity: 128 });
+    const physics = await PhysicsWorld.create({ entities, fixedStepHz: 60 });
+    for (const s of createPhysicsSystems(physics)) entities.addSystem(s);
+    const ctx = { entities, physics, random: new Random(7) };
+    const target = new Destruction(ctx, authoredStructure([{
+      kind: 'wall', center: [0, 1.5, 0], quaternion: [0, 0, 0, 1], halfExtents: [2, 1.5, 0.1], cell: 1,
+    }]), { loadTicks: 120 });
+    const source = new Destruction(ctx, authoredStructure([{
+      kind: 'slab', center: [0, 2, -2], quaternion: [0, 0, 0, 1], halfExtents: [0.4, 0.3, 0.4], cell: 1,
+    }]), { loadTicks: 120 });
+    for (const d of sourceFirst ? [source, target] : [target, source]) {
+      for (const s of d.systems()) entities.addSystem(s);
+    }
+    source.debris.detach(source.pieces.map((p) => p.id), (v) => v.clone().set(0, 0, 10));
+    expect(target.stats().last).toBeNull();
+    let worst = 0;
+    for (let i = 0; i < 30; i++) {
+      entities.runStage('fixed', DT);
+      worst = Math.max(worst, target.stats().last?.worst ?? 0);
+    }
+    expect(worst).toBeGreaterThan(0);
+    entities.dispose();
+    physics.dispose();
+  });
+
+  it('samples the resting weight on both buildings in the same physics step', async () => {
+    const entities = new EntityWorld({ capacity: 128 });
+    const physics = await PhysicsWorld.create({ entities, fixedStepHz: 60 });
+    for (const s of createPhysicsSystems(physics)) entities.addSystem(s);
+    const buildings = [-5, 5].map((x) => {
+      const d = new Destruction({ entities, physics, random: new Random(7) }, authoredStructure([{
+        kind: 'slab', center: [x, 0.1, 0], quaternion: [0, 0, 0, 1], halfExtents: [2, 0.1, 2], cell: 1,
+      }]));
+      for (const s of d.systems()) entities.addSystem(s);
+      const block = physics.bodies.create({ type: 'dynamic', position: { x, y: 0.7, z: 0 } });
+      physics.bodies.addCollider(block, { owner: entities.create(), shape: { kind: 'box', hx: 0.5, hy: 0.5, hz: 0.5 }, mass: 3000 });
+      return d;
+    });
+    for (let i = 0; i < 24; i++) entities.runStage('fixed', DT);
+    for (const d of buildings) expect(d.stats().last).not.toBeNull();
+    entities.dispose();
+    physics.dispose();
+  });
+
+  it('keeps the highest live iteration request across overlapping checkpoint lifetimes', async () => {
+    const entities = new EntityWorld({ capacity: 4096 });
+    const physics = await PhysicsWorld.create({ entities, fixedStepHz: 60, solverIterations: 4 });
+    const make = (x: number, solverIterations: number) => new Destruction({ entities, physics, random: new Random(7) }, { pieces: buildBuilding({ x, floors: 1 }).pieces }, { solverIterations });
+    const old = make(0, 6);
+    const next = make(20, 6);
+    old.dispose();
+    expect(physics.solverIterations).toBe(6);
+    const extra = make(40, 8);
+    expect(physics.solverIterations).toBe(8);
+    extra.dispose();
+    expect(physics.solverIterations).toBe(6);
+    next.dispose();
+    expect(physics.solverIterations).toBe(4);
+    entities.dispose();
+    physics.dispose();
   });
 
   it('share one set of effects and sounds: defined once, kept while any structure lives, hosted by one', async () => {
@@ -236,6 +300,26 @@ describe('StrainWorkerPool', () => {
     b.dispose();
     expect(FakeWorker.made[0]!.terminated).toBe(true);
     expect(pool.running).toBe(false);
+  });
+
+  it('recovers the last acknowledged cuts and an outstanding step exactly once', async () => {
+    (globalThis as { Worker?: unknown }).Worker = FakeWorker;
+    const host = new WorkerStrainHost();
+    const graph = data();
+    host.init(graph, () => {});
+    await turn();
+    const ground = Array.from(graph.connB, (b, i) => b < 0 ? i : -1).filter((i) => i >= 0);
+    host.sever(ground.slice(1));
+    host.step(false, [], () => {});
+    await turn();
+    FakeWorker.made[0]!.breakOnStep = true;
+    host.sever([ground[0]!]);
+    const replies: number[] = [];
+    host.step(false, [], (s) => replies.push(s.liveNodes));
+    await turn();
+    expect(replies).toEqual([0]);
+    expect(host.mode).toBe('inline');
+    host.dispose();
   });
 
   it('a worker that fails moves every structure on it to the main thread, with one warning, mid-step', async () => {

@@ -4,6 +4,7 @@ import type { Entity } from '../ecs/EntityWorld';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
 import type { BodyHandle, ColliderHandle, QuatLike, Vec3Like } from '../physics/types';
 import { SharedBudget, type BudgetMember } from './Budget';
+import { profile } from './core/materials';
 import type { Piece } from './core/pieces';
 
 /**
@@ -23,7 +24,7 @@ import type { Piece } from './core/pieces';
  */
 
 export interface DebrisSettings {
-  /** kg/m³ of loose chunks. */
+  /** Explicit override only. Otherwise keep each authored mass, even on shrunk hulls. */
   density: number;
   /** A multi-chunk body shatters when its velocity changes this much in one step (an impact). */
   shatterDeltaV: number;
@@ -50,6 +51,8 @@ export type DebrisOptions = { [K in keyof DebrisSettings]?: DebrisSettings[K] | 
  * and velocities. Hinges, nets and the support graph are not kept: they are rebuilt or let go.
  */
 export interface DebrisSave {
+  /** Remaining groups in impact order. A surviving piece identifies the parent across worlds. */
+  breaks?: Array<{ parent: number; groups: number[][]; started: boolean; secondary: boolean }>;
   gone: number[];
   piles: Array<{ pieces: number[]; pose: number[] }>;
   bodies: Array<{ pieces: number[]; pose: number[]; linvel: [number, number, number]; angvel: [number, number, number] }>;
@@ -274,7 +277,8 @@ export class Debris implements BudgetMember {
   /** Chunks that changed body since `takeMoved` last ran. */
   private readonly moved = new Set<number>();
   /** Shatters still breaking out, oldest first (`breakPending`). */
-  private readonly breakQueue: Array<{ body: number; groups: number[][] }> = [];
+  private readonly breakQueue: Array<{ body: number; groups: number[][]; started: boolean; secondary: boolean }> = [];
+  private readonly chunkMass: Float64Array;
   private readonly byHandle = new Map<BodyHandle, Body>();
   /** Bumped whenever a chunk changes body (comes loose, splits, settles, wakes, goes): hinges regroup only then. */
   version = 0;
@@ -289,7 +293,7 @@ export class Debris implements BudgetMember {
   private tick = 0;
   private nextBodyId = 0;
   /** Bodies created, split, settled and cleared, for the HUD; `dropped`: rubble chunks that lost their last path to the ground and fell. */
-  readonly counters = { created: 0, shattered: 0, piled: 0, cleared: 0, crushed: 0, flung: 0, sunk: 0, dropped: 0, bounced: 0 };
+  readonly counters = { created: 0, shattered: 0, refined: 0, constrained: 0, piled: 0, cleared: 0, crushed: 0, flung: 0, sunk: 0, dropped: 0, bounced: 0 };
   /** The latest flings, for the soak and probes. */
   readonly flings: Fling[] = [];
   /** Bodies seen going through the floor, for the soak: how they came loose, how old, how fast. */
@@ -297,7 +301,7 @@ export class Debris implements BudgetMember {
   /** Chunks the budget (or the kill plane) cleared away, so the view can hide them. */
   onGone: ((pieces: readonly number[]) => void) | null = null;
   /** A multi-chunk body just broke up on impact (its glue can become a net of hinges). */
-  onShatter: ((pieces: readonly number[]) => void) | null = null;
+  onShatter: ((pieces: readonly number[], secondary: boolean, source: BodyHandle) => void) | null = null;
   /** A wall or column still upright as built landed hard (`fixedUpdate`), and `body` is about to be crushed: where, its mass, its chunks. */
   onBuckle: ((at: THREE.Vector3, mass: number, pieces: readonly number[], body: BodyHandle) => void) | null = null;
   /** Landings this step that did not shatter anything: where the hardest was, the mass of all that landed, and how fast the hardest came down. */
@@ -338,6 +342,7 @@ export class Debris implements BudgetMember {
     const o = { ...DEFAULT_DEBRIS };
     for (const k of Object.keys(o) as Array<keyof DebrisSettings>) o[k] = options[k] ?? o[k];
     this.options = o;
+    this.chunkMass = Float64Array.from(pieces, (p) => options.density === undefined ? p.mass : p.volume * options.density);
     this.budget = budget;
     budget.join(this);
     this.physics = physics;
@@ -371,13 +376,13 @@ export class Debris implements BudgetMember {
    * come away together don't start out pressed against each other (or
    * against the edge a hinge pivots on).
    */
-  private addChunkCollider(body: BodyHandle, piece: number, shrunk: boolean, position: Vec3Like, rotation?: QuatLike, density?: number): ColliderHandle | 0 {
+  private addChunkCollider(body: BodyHandle, piece: number, shrunk: boolean, position: Vec3Like, rotation?: QuatLike, mass?: number): ColliderHandle | 0 {
     const shape = this.shapes[piece]!;
     const vertices = shrunk ? shape.shrunk : shape.full;
     // Standing chunks report what presses on them: loose weight resting on the structure is Strain's to carry.
     // Loose and settled ones report being squeezed: debris can't hold up what a column could.
     const forceEvents = body === this.building ? RESTING_FORCE : SQUEEZE_FORCE;
-    const base = { owner: this.owner, part: piece, position, rotation, density, friction: FRICTION, restitution: RESTITUTION, forceEvents, layer: this.layer };
+    const base = { owner: this.owner, part: piece, position, rotation, mass, friction: FRICTION, restitution: RESTITUTION, forceEvents, layer: this.layer };
     const bodies = this.physics.bodies;
     if (shape.kind === 'mesh') {
       try {
@@ -477,9 +482,13 @@ export class Debris implements BudgetMember {
     return out;
   }
 
+  /** Notify walkable geometry independently of the hinge layer's takeMoved drain. */
+  onChange: ((piece: number) => void) | null = null;
+
   private setState(piece: number, state: number): void {
     this.state[piece] = state;
     this.moved.add(piece);
+    this.onChange?.(piece);
   }
 
   /** The body a chunk belongs to now (the building, the rubble, or its loose body), or null if it is gone. */
@@ -809,6 +818,27 @@ export class Debris implements BudgetMember {
   }
 
   /** The chunk leaves the building or the rubble: its fixed collider goes. */
+  /** Replace a standing plate atomically. A bent polygon may be non-planar, so use its convex envelope. */
+  reshapeSteel(shape: Piece): boolean {
+    const p = shape.id;
+    if (this.state[p] !== STANDING) return false;
+    const previous = this.shapes[p]!;
+    const next = chunkShape(shape);
+    next.kind = 'hull';
+    this.shapes[p] = next;
+    const c = this.addChunkCollider(this.building, p, false, new THREE.Vector3(...shape.centroid));
+    if (!c) {
+      this.shapes[p] = previous;
+      return false;
+    }
+    const old = this.collider[p]!;
+    if (old) this.physics.bodies.removeCollider(old as ColliderHandle, false);
+    this.collider[p] = c;
+    this.version++;
+    this.lostSupport(p);
+    return true;
+  }
+
   private dropFixed(piece: number): void {
     this.version++;
     const s = this.state[piece];
@@ -846,6 +876,20 @@ export class Debris implements BudgetMember {
     this.unhold(piece);
   }
 
+  private centerOfMass(group: readonly number[]): THREE.Vector3 {
+    let total = 0;
+    const center = new THREE.Vector3();
+    for (const p of group) {
+      const [x, y, z] = this.pieces[p]!.centroid;
+      const mass = this.chunkMass[p]!;
+      center.x += x * mass;
+      center.y += y * mass;
+      center.z += z * mass;
+      total += mass;
+    }
+    return center.divideScalar(total);
+  }
+
   /**
    * Turn standing chunks into one loose body (a strain island, or one element
    * of it), at rest or with a velocity given at its centre of mass.
@@ -853,16 +897,7 @@ export class Debris implements BudgetMember {
   detach(group: readonly number[], linvel?: (center: THREE.Vector3) => THREE.Vector3): number {
     const live = group.filter((p) => this.state[p] === STANDING);
     if (live.length === 0) return -1;
-    let mass = 0;
-    const com = new THREE.Vector3();
-    for (const p of live) {
-      const piece = this.pieces[p]!;
-      mass += piece.mass;
-      com.x += piece.centroid[0] * piece.mass;
-      com.y += piece.centroid[1] * piece.mass;
-      com.z += piece.centroid[2] * piece.mass;
-    }
-    com.divideScalar(mass);
+    const com = this.centerOfMass(live);
     const v = linvel ? linvel(com) : new THREE.Vector3();
     // Continuous collision for single chunks (a later blast can make any of them fast) and anything
     // thrown fast; big clusters are too slow and too large to tunnel.
@@ -870,7 +905,7 @@ export class Debris implements BudgetMember {
     const id = this.nextBodyId++;
     for (const p of live) {
       this.dropFixed(p);
-      this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.options.density);
+      this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.chunkMass[p]!);
       this.setState(p, id);
     }
     this.addBody({ id, body, pieces: live, origin: com, born: this.tick, from: 'detach', lastVel: v.clone(), jolt: 0, motion: 1, asleepTicks: 0 });
@@ -936,7 +971,7 @@ export class Debris implements BudgetMember {
     this.guard();
     const bodies = this.physics.bodies;
     const v = new THREE.Vector3();
-    const toSplit: Body[] = [];
+    // One job per body. A later hit cannot schedule the same colliders twice.
     const toBuckle: Body[] = [];
     const toPile: Body[] = [];
     const { shatterDeltaV } = this.options;
@@ -963,11 +998,13 @@ export class Debris implements BudgetMember {
       b.jolt = v.distanceTo(b.lastVel);
       b.fall = Math.max(b.fall * FALL_FADE, -b.lastVel.y);
       // Landed: stopped hard in one step, or (an upright member coming down on loose debris) over a few.
-      const hard = b.jolt > shatterDeltaV;
-      const stopped = hard || b.fall - Math.max(0, -v.y) > shatterDeltaV;
+      const threshold = shatterDeltaV * profile(this.pieces[b.pieces[0]!]!).impact;
+      const hard = b.jolt > threshold;
+      const stopped = hard || b.fall - Math.max(0, -v.y) > threshold;
       if (b.pieces.length > 1 && this.tick - b.born > 6 && stopped && this.upright(b)) toBuckle.push(b);
-      else if (b.pieces.length > 1 && this.tick - b.born > 6 && hard) toSplit.push(b);
-      else if (-b.lastVel.y > LANDING && v.y - b.lastVel.y > LANDING) {
+      else if (b.pieces.length > 1 && this.tick - b.born > 6 && hard && this.shatter(b, v, threshold)) {
+        // The first actual split below emits the event.
+      } else if (-b.lastVel.y > LANDING && v.y - b.lastVel.y > LANDING) {
         const mass = bodies.mass(b.body);
         landedMass += mass;
         const hit = mass * (v.y - b.lastVel.y);
@@ -1003,11 +1040,6 @@ export class Debris implements BudgetMember {
       if (comY < -30) this.clear(b);
     }
     this.breakPending();
-    for (const b of toSplit) {
-      this.shatter(b);
-      this.counters.shattered++;
-      this.onShatter?.(b.pieces);
-    }
     // A wall or column that lands hard still standing as built took the blow as a member, what was
     // above it coming down on it: it is crushed. Shattered into blocks, a falling tower's walls stood
     // on the ground as a stack and held the storeys above up for a second or more. Crushing only the
@@ -1242,21 +1274,12 @@ export class Debris implements BudgetMember {
     const pose = this.rubblePose[group[0]!]!.clone();
     pose.decompose(_p, _q, _s);
     const rotation = _q.clone();
-    let mass = 0;
-    const com = new THREE.Vector3();
-    for (const p of group) {
-      const piece = this.pieces[p]!;
-      mass += piece.mass;
-      com.x += piece.centroid[0] * piece.mass;
-      com.y += piece.centroid[1] * piece.mass;
-      com.z += piece.centroid[2] * piece.mass;
-    }
-    com.divideScalar(mass);
+    const com = this.centerOfMass(group);
     const body = this.physics.bodies.create({ type: 'dynamic', position: com.clone().applyMatrix4(pose), rotation });
     const id = this.nextBodyId++;
     for (const p of group) {
       this.dropFixed(p);
-      this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.options.density);
+      this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.chunkMass[p]!);
       this.setState(p, id);
     }
     this.addBody({ id, body, pieces: [...group], origin: com, born: this.tick, from: 'wake', lastVel: new THREE.Vector3(), jolt: 0, motion: 1, asleepTicks: 0 });
@@ -1269,7 +1292,8 @@ export class Debris implements BudgetMember {
    * cluster stays in the body; the rest break out over the next few steps, a collider budget at a
    * time (`breakPending`). A cluster that lands hard again breaks up in turn.
    */
-  private shatter(b: Body): void {
+  private shatter(b: Body, velocity: THREE.Vector3, threshold: number): boolean {
+    if (this.breakQueue.some((job) => job.body === b.id)) return false;
     const cell = this.options.shatterCell;
     let groups: number[][];
     if (cell <= 0) {
@@ -1285,9 +1309,31 @@ export class Debris implements BudgetMember {
       }
       groups = [...byCell.values()];
     }
-    if (groups.length < 2) return;
+    const secondary = groups.length < 2;
+    if (secondary) {
+      // A cluster already occupies one cell. Peel off the impact side, using
+      // the change in velocity in the body's rest frame as a contact normal.
+      // Keep a reserve for primary breaks and never refine a gentle landing.
+      if (b.jolt < threshold * 1.3) return false;
+      const queued = this.breakQueue.reduce((n, job) => n + job.groups.length, 0);
+      if (this.budget.total + queued + 1 > this.budget.limit * 0.9) {
+        this.counters.constrained++;
+        this.letGo?.(b.body);
+        return false;
+      }
+      this.physics.bodies.pose(b.body, _t, _r);
+      const axis = velocity.clone().sub(b.lastVel).applyQuaternion(_q.set(_r.x, _r.y, _r.z, _r.w).invert());
+      const score = (p: number): number => {
+        const c = this.pieces[p]!.centroid;
+        return c[0] * axis.x + c[1] * axis.y + c[2] * axis.z;
+      };
+      const sorted = [...b.pieces].sort((a, c) => score(a) - score(c) || a - c);
+      const n = b.jolt > threshold * 2 ? Math.floor(sorted.length / 2) : 1;
+      groups = [sorted.slice(n), sorted.slice(0, n)];
+    }
     groups.sort((a, c) => c.length - a.length);
-    this.breakQueue.push({ body: b.id, groups: groups.slice(1) });
+    this.breakQueue.push({ body: b.id, groups: groups.slice(1), secondary, started: false });
+    return true;
   }
 
   /** Break `which` chunks out of a body as single chunks that carry on with its motion; the rest stay together. */
@@ -1320,7 +1366,20 @@ export class Debris implements BudgetMember {
         }
       }
       if (job.groups.length === 0) this.breakQueue.shift();
-      if (now.length > 0) this.breakOut(b, now);
+      if (now.length === 0) continue;
+      if (job.secondary && this.budget.full()) {
+        this.counters.constrained++;
+        this.letGo?.(b.body);
+        continue;
+      }
+      const original = b.pieces;
+      this.breakOut(b, now);
+      if (!job.started) {
+        job.started = true;
+        this.counters.shattered++;
+        if (job.secondary) this.counters.refined++;
+        this.onShatter?.(original, job.secondary, b.body);
+      }
     }
   }
 
@@ -1337,6 +1396,8 @@ export class Debris implements BudgetMember {
     const lin = new THREE.Vector3(_lv.x, _lv.y, _lv.z);
     const ang = new THREE.Vector3(_av.x, _av.y, _av.z);
     const q = new THREE.Quaternion(_r.x, _r.y, _r.z, _r.w);
+    bodies.centerOfMass(b.body, _t2);
+    const oldCenter = new THREE.Vector3(_t2.x, _t2.y, _t2.z);
     const origin = b.origin;
     const leaving = new Set<number>();
     for (const g of groups) for (const p of g) leaving.add(p);
@@ -1349,11 +1410,17 @@ export class Debris implements BudgetMember {
     // What it lost moved its centre of mass, which reads as a jolt next step: it counts as new, so it
     // doesn't shatter again on that alone.
     b.born = this.tick;
+    // Splitting a spinning assembly changes the retained body's centre too.
+    bodies.centerOfMass(b.body, _t2);
+    const speedAt = (point: THREE.Vector3): THREE.Vector3 => lin.clone().add(ang.clone().cross(point.clone().sub(oldCenter)));
+    b.lastVel.copy(speedAt(new THREE.Vector3(_t2.x, _t2.y, _t2.z)));
+    bodies.setVelocity(b.body, b.lastVel, ang);
     this.version++;
     /** A rest point's place in the world now, and how fast it moves with the old body. */
     const place = (c: THREE.Vector3): { world: THREE.Vector3; vel: THREE.Vector3 } => {
       const local = c.clone().sub(origin).applyQuaternion(q);
-      return { world: local.clone().add(pos), vel: lin.clone().add(ang.clone().cross(local)) };
+      const world = local.add(pos);
+      return { world, vel: speedAt(world) };
     };
     for (const g of groups) {
       if (g.length === 1) {
@@ -1364,22 +1431,13 @@ export class Debris implements BudgetMember {
         this.loose(p, world, q, vel, ang, 'split');
         continue;
       }
-      let mass = 0;
-      const com = new THREE.Vector3();
-      for (const p of g) {
-        const piece = this.pieces[p]!;
-        mass += piece.mass;
-        com.x += piece.centroid[0] * piece.mass;
-        com.y += piece.centroid[1] * piece.mass;
-        com.z += piece.centroid[2] * piece.mass;
-      }
-      com.divideScalar(mass);
+      const com = this.centerOfMass(g);
       // Its own frame, at its centre of mass (like a detached body), turned as the old body was.
       const { world: at, vel } = place(com);
       const body = bodies.create({ type: 'dynamic', position: at, rotation: q, linearVelocity: vel, angularVelocity: ang, ccd: vel.length() > FAST });
       const id = this.nextBodyId++;
       for (const p of g) {
-        this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.options.density);
+        this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.chunkMass[p]!);
         this.setState(p, id);
       }
       this.addBody({ id, body, pieces: [...g], origin: com, born: this.tick, from: 'split', lastVel: vel.clone(), jolt: 0, motion: 1, asleepTicks: 0 });
@@ -1394,7 +1452,7 @@ export class Debris implements BudgetMember {
     // A chunk flung off the rim of a spinning wall starts no faster than anything else may move.
     if (vel.lengthSq() > MAX_SPEED * MAX_SPEED) vel.setLength(MAX_SPEED);
     const body = this.physics.bodies.create({ type: 'dynamic', position: center, rotation: q, linearVelocity: vel, angularVelocity: ang, ccd: true });
-    this.collider[p] = this.addChunkCollider(body, p, true, ZERO, undefined, this.options.density);
+    this.collider[p] = this.addChunkCollider(body, p, true, ZERO, undefined, this.chunkMass[p]!);
     const id = this.nextBodyId++;
     this.setState(p, id);
     this.addBody({ id, body, pieces: [p], origin: new THREE.Vector3(cx, cy, cz), born: this.tick, from, lastVel: vel.clone(), jolt: 0, motion: 1, asleepTicks: 0 });
@@ -1418,7 +1476,14 @@ export class Debris implements BudgetMember {
       this.physics.bodies.velocity(b.body, _lv, _av);
       bodies.push({ pieces, pose: [...this.restToWorld(pieces[0]!, m).elements], linvel: [_lv.x, _lv.y, _lv.z], angvel: [_av.x, _av.y, _av.z] });
     }
-    return { gone, piles, bodies };
+    const breaks: NonNullable<DebrisSave['breaks']> = [];
+    for (const job of this.breakQueue) {
+      const parent = this.bodies.get(job.body)?.pieces[0];
+      if (parent === undefined) continue;
+      const groups = job.groups.map((g) => g.filter((p) => this.state[p] === job.body)).filter((g) => g.length);
+      if (groups.length) breaks.push({ parent, groups, started: job.started, secondary: job.secondary });
+    }
+    return { gone, piles, bodies, breaks };
   }
 
   /**
@@ -1459,25 +1524,22 @@ export class Debris implements BudgetMember {
       if (pieces.length === 0) continue;
       const pose = new THREE.Matrix4().fromArray(saved.pose);
       pose.decompose(_p, _q, _s);
-      let mass = 0;
-      const com = new THREE.Vector3();
-      for (const p of pieces) {
-        const piece = this.pieces[p]!;
-        mass += piece.mass;
-        com.x += piece.centroid[0] * piece.mass;
-        com.y += piece.centroid[1] * piece.mass;
-        com.z += piece.centroid[2] * piece.mass;
-      }
-      com.divideScalar(mass);
+      const com = this.centerOfMass(pieces);
       const v = new THREE.Vector3(...saved.linvel);
       const body = this.physics.bodies.create({ type: 'dynamic', position: com.clone().applyMatrix4(pose), rotation: _q.clone(), linearVelocity: v, angularVelocity: new THREE.Vector3(...saved.angvel), ccd: pieces.length === 1 || v.length() > FAST });
       const id = this.nextBodyId++;
       for (const p of pieces) {
         this.dropFixed(p);
-        this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.options.density);
+        this.collider[p] = this.addChunkCollider(body, p, true, this.offset(p, com), undefined, this.chunkMass[p]!);
         this.setState(p, id);
       }
       this.addBody({ id, body, pieces, origin: com, born: this.tick, from: 'wake', lastVel: v.clone(), jolt: 0, motion: 1, asleepTicks: 0 });
+    }
+    for (const job of save.breaks ?? []) {
+      const body = this.state[job.parent];
+      if (body === undefined || body < 0) continue;
+      const groups = job.groups.map((g) => g.filter((p) => this.state[p] === body)).filter((g) => g.length);
+      if (groups.length) this.breakQueue.push({ body, groups, started: job.started, secondary: job.secondary });
     }
     // What the restored rubble rests on, once all of it is in.
     for (const p of restored) this.link(p, this.findSupports(p));

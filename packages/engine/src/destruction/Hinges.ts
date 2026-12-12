@@ -1,3 +1,4 @@
+import { profile } from './core/materials';
 import * as THREE from 'three/webgpu';
 import type { BodyHandle, JointHandle, QuatLike, Vec3Like } from '../physics/types';
 import { SharedBudget, type BudgetMember } from './Budget';
@@ -184,7 +185,10 @@ export class Hinges implements BudgetMember {
     for (const c of conns) {
       if (this.ofConn.has(c)) continue;
       const k = this.connections[c]!;
-      const h: Hinge = { id: this.nextId++, conn: c, a: k.a, b: k.b, health, grade, alive: true, key: null };
+      const a = profile(this.pieces[k.a]!).hinge;
+      const hold = k.b === GROUND ? a : Math.min(a, profile(this.pieces[k.b]!).hinge);
+      if (hold === 0) continue;
+      const h: Hinge = { id: this.nextId++, conn: c, a: k.a, b: k.b, health, grade: grade * hold, alive: true, key: null };
       this.hinges.push(h);
       this.ofConn.set(c, h);
       this.fresh.push(h);

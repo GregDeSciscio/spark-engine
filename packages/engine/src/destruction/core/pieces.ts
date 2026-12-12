@@ -1,3 +1,4 @@
+import type { DestructionMaterial } from './materials';
 import { add, cross, plane, polygonMoments, scale, type P2, type V3 } from './math';
 
 /**
@@ -27,12 +28,12 @@ export interface Piece {
   centroid: V3;
   volume: number;
   mass: number;
+  material?: DestructionMaterial | undefined;
   min: V3;
   max: V3;
   /**
    * What its painted faces are finished in: a surface name (`brick`, `concrete`, `metal`; a suffix
-   * after a dot is a variant, as Blender material names have). Broken faces are raw concrete
-   * whatever it is. Left out: the structure's own paint (`CHUNK_PALETTE`).
+   * after a dot is a variant, as Blender material names have). The structural material determines the exposed core. Left out: the structure's own paint (`CHUNK_PALETTE`).
    */
   finish?: string | undefined;
   /** The paint under a finish that takes one (`metal`), as the material's colour and metalness: what `SurfaceLibrary.applyTo` keeps for level geometry. */

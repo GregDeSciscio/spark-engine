@@ -1,3 +1,5 @@
+import { DustVolume } from './DustVolume';
+import { DESTRUCTION_MATERIALS, type DestructionMaterial } from './core/materials';
 import * as THREE from 'three/webgpu';
 import type { AudioSystem } from '../audio/AudioSystem';
 import { DisposeBag } from '../core/Disposable';
@@ -170,6 +172,7 @@ const TRICKLE: ParticleEmitterDescriptorInput = {
 const UP = { x: 0, y: 1, z: 0 };
 
 export interface FxDeps {
+  readonly scale?: number;
   readonly entities: EntityWorld;
   /** Without it (or on a tier with no GPU particles) there are no particles. */
   readonly vfx?: ParticleSystem | undefined;
@@ -191,6 +194,10 @@ export class DestructionFx {
    */
   private readonly emitters: Record<'fireball' | 'dust' | 'grit' | 'trickle' | 'collapse', Entity[]>;
   private readonly next: Record<'fireball' | 'dust' | 'grit' | 'trickle' | 'collapse', number> = { fireball: 0, dust: 0, grit: 0, trickle: 0, collapse: 0 };
+  readonly volume?: DustVolume;
+  private readonly fragments: Entity[] = [];
+  private used = 0;
+  private issued = 0;
   private readonly flash = new THREE.PointLight(0xffb066, 0, 22, 2);
   private flashLeft = 0;
   private warmed = false;
@@ -218,12 +225,50 @@ export class DestructionFx {
       return out;
     };
     this.emitters = { fireball: pool(FIREBALL, 2), dust: pool(DUST, 10), grit: pool(GRIT, 3), trickle: pool(TRICKLE, 3), collapse: pool(COLLAPSE, 4) };
+    if (deps.vfx?.available) {
+      this.volume = new DustVolume(Math.min(10, Math.max(3, Math.round(8 * (deps.scale ?? 1)))));
+      this.object.add(this.volume.mesh);
+      this.bag.add(() => this.volume?.dispose());
+      const geometry = new THREE.OctahedronGeometry(0.5).scale(1.2, 0.56, 0.86);
+      this.bag.add(() => geometry.dispose());
+      const slots = Math.max(2, Math.min(8, Math.round(6 * (deps.scale ?? 1))));
+      for (let i = 0; i < slots; i++) {
+        const material = new THREE.MeshStandardNodeMaterial({ roughness: 0.93 });
+        this.bag.add(() => material.dispose());
+        const eid = this.emitter({
+          capacity: 1536, rate: 0, seed: 470 + i, space: 'world',
+          shape: { kind: 'sphere', radius: 0.18 }, direction: [0, 1, 0], spread: 0.79,
+          speed: [1.6, 10], gravity: -12, drag: 0.5, lifetime: [2.4, 5.2], size: [0.012, 0.065],
+          sizeOverLife: [[0, 1], [0.8, 1], [1, 0]],
+          colorOverLife: [[0, 0.56, 0.47, 0.37, 1], [0.4, 0.31, 0.28, 0.24, 1], [1, 0.22, 0.21, 0.2, 1]],
+          render: { kind: 'mesh', geometry, material, align: 'velocity', bounce: { restitution: 0.34, friction: 0.47 } },
+        });
+        if (eid !== null) this.fragments.push(eid);
+      }
+    }
     this.flash.position.set(0, PARKED_Y, 0);
     this.object.add(this.flash);
     this.bag.add(() => {
       this.object.remove(this.flash);
       this.flash.dispose();
     });
+  }
+
+  /** Reusing a slot twice before dispatch would move the first burst to the second origin. */
+  chips(at: THREE.Vector3, count: number, floorY: number, dir: THREE.Vector3 | null): void {
+    if (this.used >= this.fragments.length) return;
+    const slots = this.fragments.length;
+    const eid = this.fragments[this.issued++ % slots]!;
+    this.used++;
+    this.deps.vfx?.burstAt(eid, at, dir ?? UP, Math.min(560, count * 10), floorY);
+  }
+
+  get hasChips(): boolean {
+    return this.fragments.length > 0;
+  }
+
+  get chipBursts(): number {
+    return this.issued;
   }
 
   private emitter(descriptor: ParticleEmitterDescriptorInput): Entity | null {
@@ -293,7 +338,8 @@ export class DestructionFx {
     const k = radius / 1.6;
     this.burst('fireball', at, Math.round(45 * k));
     this.burst('grit', at, Math.round(160 * k), out);
-    this.burst('dust', at, Math.round(110 * k));
+    this.volume?.emit(at, radius * 2, 1.45);
+    this.burst('dust', at, Math.round((this.volume ? 35 : 110) * k));
     // The blast wave raises a ring of dust off the ground around it.
     const ground = Math.max(0.25, at.y - 1.2);
     for (let i = 0; i < 6; i++) {
@@ -318,13 +364,17 @@ export class DestructionFx {
   }
 
   /** A falling body broke up on impact. */
-  shatter(at: THREE.Vector3, mass: number): void {
+  shatter(at: THREE.Vector3, mass: number, material: DestructionMaterial = 'concrete'): void {
+    const dust = DESTRUCTION_MATERIALS[material].dust;
+    if (material === 'steel') this.clang(at, 3);
+    if (material === 'wood' || material === 'glass') this.play('crack', at, 0.65, 0.07);
     // A big piece coming down raises a cloud that hangs over the wreck for a while.
-    if (mass > 4000) this.burst('collapse', at, Math.min(40, Math.round(mass / 1500)));
+    if (mass * dust > 300) this.volume?.emit(at, Math.min(3.2, 0.8 + Math.cbrt(mass) * 0.08), Math.min(1.6, dust * 0.88));
+    if (mass * dust > 4000) this.burst('collapse', at, Math.min(40, Math.round(mass * dust / 1500)));
     const n = Math.min(60, Math.round(mass / 300));
-    this.burst('dust', at, Math.max(10, n));
+    this.burst('dust', at, Math.ceil(Math.max(10, n) * dust));
     this.burst('grit', at, Math.max(10, n * 2));
-    this.play('crumble', at, Math.min(1, 0.35 + mass / 20000), 0.08);
+    if (dust >= 0.5) this.play('crumble', at, Math.min(1, 0.35 + mass / 20000), 0.08);
     this.play('thud', at, Math.min(1, 0.3 + mass / 15000), 0.05);
     this.rubble += mass;
     this.roar(at);
@@ -387,6 +437,8 @@ export class DestructionFx {
 
   /** Once per frame. `listener` is the camera position (shake falls off with distance). */
   update(dt: number, listener: THREE.Vector3): void {
+    this.used = 0;
+    this.volume?.update(dt, listener);
     this.clock += dt;
     this.listener.copy(listener);
     if (!this.warmed) {

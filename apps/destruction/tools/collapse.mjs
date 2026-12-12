@@ -68,7 +68,7 @@ try {
     );
     if (marks.has(i)) {
       const st = await page.evaluate(() => window.__spark.game.stats());
-      result.checkpoints.push({ frame: i, standing: st.standing, bodies: st.bodies, sleeping: st.sleeping, settled: st.debris.piled, created: st.debris.created, shattered: st.debris.shattered, cleared: st.debris.cleared, flung: st.debris.flung, links: st.hinges.links, formed: st.hinges.formed, torn: st.hinges.torn, ropes: st.ropes, cascadeSteps: st.cascadeSteps, cascading: st.cascading, maxSpeed: +st.sanity.maxSpeed.toFixed(2), minY: +st.sanity.minY.toFixed(2) });
+      result.checkpoints.push({ frame: i, standing: st.standing, bodies: st.bodies, sleeping: st.sleeping, settled: st.debris.piled, created: st.debris.created, shattered: st.debris.shattered, refined: st.debris.refined, constrained: st.debris.constrained, cleared: st.debris.cleared, flung: st.debris.flung, links: st.hinges.links, formed: st.hinges.formed, torn: st.hinges.torn, ropes: st.ropes, cascadeSteps: st.cascadeSteps, cascading: st.cascading, maxSpeed: +st.sanity.maxSpeed.toFixed(2), minY: +st.sanity.minY.toFixed(2) });
     }
   }
   const sum = (k) => rows.reduce((s, r) => s + r[k], 0);

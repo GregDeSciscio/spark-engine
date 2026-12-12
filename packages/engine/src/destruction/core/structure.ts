@@ -1,3 +1,4 @@
+import { profile } from './materials';
 import { GROUND, type Connection } from './connections';
 import type { Piece } from './pieces';
 
@@ -13,6 +14,8 @@ export interface StructureData {
   /** kg */
   mass: Float64Array;
   connCount: number;
+  /** The weaker side limits a bond. Missing on hand-built fixtures means concrete. */
+  strength?: Float64Array;
   connA: Int32Array;
   /** Node, or −1 for the ground. */
   connB: Int32Array;
@@ -39,6 +42,7 @@ export function buildStructure(pieces: readonly Piece[], connections: readonly C
     center.set(p.centroid, i * 3);
     mass[i] = p.mass;
   });
+  const strength = new Float64Array(m);
   const connA = new Int32Array(m);
   const connB = new Int32Array(m);
   const point = new Float64Array(m * 3);
@@ -57,6 +61,8 @@ export function buildStructure(pieces: readonly Piece[], connections: readonly C
   polyStart[m] = total;
   const polyXY = new Float64Array(total * 2);
   connections.forEach((c, k) => {
+    const sa = profile(pieces[c.a]!).strength;
+    strength[k] = c.b < 0 ? sa : Math.min(sa, profile(pieces[c.b]!).strength);
     connA[k] = c.a;
     connB[k] = c.b === GROUND ? -1 : c.b;
     point.set(c.point, k * 3);
@@ -71,5 +77,5 @@ export function buildStructure(pieces: readonly Piece[], connections: readonly C
       polyXY[(polyStart[k]! + j) * 2 + 1] = y;
     });
   });
-  return { nodeCount: n, center, mass, connCount: m, connA, connB, point, normal, e1, e2, area, i1, i2, polyStart, polyXY };
+  return { nodeCount: n, center, mass, strength, connCount: m, connA, connB, point, normal, e1, e2, area, i1, i2, polyStart, polyXY };
 }

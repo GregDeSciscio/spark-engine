@@ -1,4 +1,4 @@
-import { buildBuilding, fractureRect, prism, rng, type BuildingParams, type Piece, type PieceFrame as Frame, type V3 } from '@spark/engine';
+import { fractureBoxes, buildBuilding, fractureRect, prism, rng, type BuildingParams, type Piece, type PieceFrame as Frame, type V3 } from '@spark/engine';
 
 /**
  * The sandbox arena: two buildings a street apart, a fractured footbridge
@@ -21,7 +21,10 @@ export const ARENA_B: Partial<BuildingParams> = { x: 6, z: -5, width: 14, depth:
 /** The tower (on unless `?tower=0`): eight storeys behind the street, for the solver at the size it was scaled for. */
 export const TOWER: Partial<BuildingParams> = { x: -4, z: 12, width: 10, depth: 8, floors: 8, seed: 19 };
 
-export function buildArena(options: { tower?: boolean } = {}): Arena {
+export const SAMPLE_MATERIALS = ['concrete', 'brick', 'wood', 'glass', 'steel', 'plaster'] as const;
+export const sampleX = (i: number): number => (2.5 - i) * 4;
+
+export function buildArena(options: { tower?: boolean; materials?: boolean } = {}): Arena {
   const pieces: Piece[] = [];
   const groups: Arena['groups'] = [];
   let elementBase = 0;
@@ -91,6 +94,17 @@ export function buildArena(options: { tower?: boolean } = {}): Arena {
   if (options.tower) {
     const t = buildBuilding(TOWER);
     take('T', t.pieces, t.elements, t.params);
+  }
+  if (options.materials) {
+    SAMPLE_MATERIALS.forEach((material, i) => {
+      const panel = fractureBoxes([{
+        material, center: [sampleX(i), 1.6, -19], quaternion: [0, 0, 0, 1],
+        halfExtents: [1.6,1.6,0.12], kind: 'wall', cell: 0.52,
+        paint: material === 'steel' ? { color: 0xa8b6c0, metalness: 0.45 } : undefined,
+        finish: material === 'brick' ? 'brick' : material === 'steel' ? 'metal' : undefined,
+      }], { seed: 19 });
+      take(material, panel, 1);
+    });
   }
   return { pieces, groups, ropes, container: { center: [mid, top - deck - 2.6 - half[1], 0], half } };
 }

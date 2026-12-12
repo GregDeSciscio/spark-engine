@@ -17,6 +17,13 @@ import { GONE, STANDING, type Debris } from './Debris';
  * soft sprites, one per filled voxel, drifting in the shader.
  */
 
+/** World-space solid level geometry, shared by clouds hosted on any building. */
+export interface SmokeBox {
+  readonly position: readonly [number, number, number];
+  readonly quaternion: readonly [number, number, number, number];
+  readonly halfExtents: readonly [number, number, number];
+}
+
 export type SmokeKind = 'smoke' | 'gas';
 
 /**
@@ -103,6 +110,7 @@ class Cloud {
   readonly min = new THREE.Vector3();
   readonly n: [number, number, number];
   readonly solid: Uint8Array;
+  staticMask?: Uint8Array;
   /** Path length from the source, or Infinity while unreached. */
   readonly dist: Float32Array;
   readonly filled: Uint8Array;
@@ -118,6 +126,7 @@ class Cloud {
   /** The cell the cloud started from (i, j, k). */
   readonly src: [number, number, number] = [0, 0, 0];
   age = 0;
+  growth = 0;
 
   constructor(kind: SmokeKind, at: THREE.Vector3) {
     this.kind = kind;
@@ -281,6 +290,8 @@ function upload(attr: THREE.InstancedBufferAttribute, start: number, count: numb
 }
 
 export class SmokeSystem {
+  private static readonly worlds = new WeakMap<object, Set<SmokeSystem>>();
+  private readonly neighbours: Set<SmokeSystem>;
   private readonly clouds: Cloud[] = [];
   private readonly debris: Debris;
   private readonly pieces: readonly Piece[];
@@ -292,7 +303,11 @@ export class SmokeSystem {
   private readonly inv = new THREE.Matrix4();
   private readonly pose = new THREE.Matrix4();
 
-  constructor(debris: Debris, pieces: readonly Piece[]) {
+  constructor(debris: Debris, pieces: readonly Piece[], private readonly solids: readonly SmokeBox[] = []) {
+    this.neighbours = SmokeSystem.worlds.get(debris.physics) ?? new Set<SmokeSystem>();
+    SmokeSystem.worlds.set(debris.physics, this.neighbours);
+    this.neighbours.add(this);
+    this.markDirty();
     this.debris = debris;
     this.pieces = pieces;
     const capacity = PER_CLOUD * MAX_CLOUDS;
@@ -391,7 +406,7 @@ export class SmokeSystem {
 
   /** The structure changed somewhere: clouds re-check their space shortly. */
   markDirty(): void {
-    this.dirty = true;
+    for (const system of this.neighbours) if (system.clouds.length) system.dirty = true;
   }
 
   /** A blast clears a pocket that refills a moment later. */
@@ -405,7 +420,52 @@ export class SmokeSystem {
 
   /** Mark voxels inside any chunk solid: standing chunks in their rest pose, loose ones and rubble where they are now. */
   private occupancy(cloud: Cloud): void {
-    cloud.solid.fill(0);
+    // The grid stays put for the cloud's entire life. Rasterise level geometry once.
+    if (this.solids.length && !cloud.staticMask) {
+      this.markStatic(cloud);
+      cloud.staticMask = cloud.solid.slice();
+    } else if (cloud.staticMask) cloud.solid.set(cloud.staticMask);
+    else cloud.solid.fill(0);
+    for (const neighbour of this.neighbours) neighbour.markChunks(cloud);
+  }
+
+  private markStatic(cloud: Cloud): void {
+    const point = this.tmp;
+    const rotation = new THREE.Quaternion();
+    const [nx, ny, nz] = cloud.n;
+    const bounds = new THREE.Box3();
+    const matrix = new THREE.Matrix4();
+    for (const box of this.solids) {
+      const [x, y, z] = box.position;
+      const [hx, hy, hz] = box.halfExtents;
+      // Thin dividers still occupy a voxel. Clip the search to the rotated box's world bounds.
+      const dx = Math.max(hx, CELL / 2);
+      const dy = Math.max(hy, CELL / 2);
+      const dz = Math.max(hz, CELL / 2);
+      rotation.set(...box.quaternion);
+      matrix.makeRotationFromQuaternion(rotation).setPosition(x, y, z);
+      bounds.min.set(-dx, -dy, -dz);
+      bounds.max.set(dx, dy, dz);
+      bounds.applyMatrix4(matrix);
+      const loX = Math.max(0, Math.floor((bounds.min.x - cloud.min.x) / CELL));
+      const loY = Math.max(0, Math.floor((bounds.min.y - cloud.min.y) / CELL));
+      const loZ = Math.max(0, Math.floor((bounds.min.z - cloud.min.z) / CELL));
+      const hiX = Math.min(nx - 1, Math.floor((bounds.max.x - cloud.min.x) / CELL));
+      const hiY = Math.min(ny - 1, Math.floor((bounds.max.y - cloud.min.y) / CELL));
+      const hiZ = Math.min(nz - 1, Math.floor((bounds.max.z - cloud.min.z) / CELL));
+      if (loX > hiX || loY > hiY || loZ > hiZ) continue;
+      rotation.invert();
+      for (let j = loY; j <= hiY; j++) for (let k = loZ; k <= hiZ; k++) for (let i = loX; i <= hiX; i++) {
+        const c = cloud.index(i, j, k);
+        if (cloud.solid[c]) continue;
+        const o = c * 3;
+        point.set(cloud.centers[o]! - x, cloud.centers[o + 1]! - y, cloud.centers[o + 2]! - z).applyQuaternion(rotation);
+        if (Math.abs(point.x) <= dx && Math.abs(point.y) <= dy && Math.abs(point.z) <= dz) cloud.solid[c] = 1;
+      }
+    }
+  }
+
+  private markChunks(cloud: Cloud): void {
     const max = new THREE.Vector3(cloud.min.x + cloud.n[0] * CELL, cloud.min.y + cloud.n[1] * CELL, cloud.min.z + cloud.n[2] * CELL);
     const wmin = new THREE.Vector3();
     const wmax = new THREE.Vector3();
@@ -458,6 +518,13 @@ export class SmokeSystem {
   }
 
   update(dt: number): void {
+    this.advance(dt);
+    this.draw();
+  }
+
+  /** Gameplay density and exposure follow physics, independent of render cadence. */
+  advance(dt: number): void {
+    if (!this.clouds.length) return;
     this.reshapeTimer -= dt;
     if (this.dirty && this.reshapeTimer <= 0) {
       this.dirty = false;
@@ -473,12 +540,26 @@ export class SmokeSystem {
       cloud.age += dt;
       if (cloud.age > KINDS[cloud.kind].seconds) this.clouds.splice(i, 1);
     }
+    for (const cloud of this.clouds) {
+      cloud.growth += (cloud.budget / GROW_SECONDS) * dt;
+      const steps = Math.floor(cloud.growth + 1e-9);
+      cloud.growth -= steps;
+      cloud.grow(steps);
+      for (const c of cloud.order) {
+        if (cloud.displaced[c]! > 0) {
+          cloud.displaced[c] = Math.max(0, cloud.displaced[c]! - dt);
+          cloud.density[c] = Math.max(0, cloud.density[c]! - 9 * dt);
+        } else cloud.density[c] = Math.min(1, cloud.density[c]! + dt);
+      }
+    }
+  }
+
+  draw(): void {
     const counts: Record<SmokeKind, number> = { smoke: 0, gas: 0 };
     // The first and last slot whose position was rewritten this frame, by kind.
     const moved: Record<SmokeKind, [number, number]> = { smoke: [Infinity, -1], gas: [Infinity, -1] };
     for (const cloud of this.clouds) {
       const k = KINDS[cloud.kind];
-      cloud.grow(Math.ceil((cloud.budget / GROW_SECONDS) * dt));
       // Thin out over the last three seconds.
       const life = Math.min(1, (k.seconds - cloud.age) / 3);
       const out = this.sprites[cloud.kind];
@@ -487,11 +568,6 @@ export class SmokeSystem {
         // Filled last means the cloud's edge: thinner there, so it has no hard shell.
         const edge = idx / cloud.budget;
         const fringe = 1 - 0.65 * edge * edge;
-        const target = cloud.displaced[c]! > 0 ? 0 : 1;
-        if (cloud.displaced[c]! > 0) cloud.displaced[c]! -= dt;
-        // Fill in fast, clear faster (a blast), come back slowly.
-        const rate = target > cloud.density[c]! ? 1.0 : 9;
-        cloud.density[c] = THREE.MathUtils.clamp(cloud.density[c]! + Math.sign(target - cloud.density[c]!) * rate * dt, 0, 1);
         const n = counts[cloud.kind]++;
         if (n >= out.alpha.count) break;
         // The same voxel in the same slot as last frame: its position is already there.
@@ -538,6 +614,8 @@ export class SmokeSystem {
   }
 
   dispose(): void {
+    this.neighbours.delete(this);
+    this.markDirty();
     for (const s of Object.values(this.sprites)) {
       s.sprite.material.dispose();
       this.object.remove(s.sprite);

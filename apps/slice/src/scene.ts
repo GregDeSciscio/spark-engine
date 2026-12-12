@@ -212,15 +212,18 @@ export function sliceScene(onApi: (api: SliceApi) => void, demo: SliceDemo = 'ya
       bag.add(() => nav?.dispose());
 
       // One Destruction per authored building: they share the world's budgets and its strain worker.
+      const smokeBoxes = statics.filter((c) => c.shape === 'box').map((c) => ({ position: c.node.position, quaternion: c.node.quaternion, halfExtents: c.halfExtents }));
       const owned = new Map<string, () => void>();
       /** Logging sounds (the probe's `listen`): structures built later, by a checkpoint load, log too. */
       let listening = false;
       const build = (name: string, boxes: readonly PieceBox[]): Destruction => {
-        const d = new Destruction(ctx, authoredStructure(boxes, { seed: SEEDS[name] ?? 1 }), { sounds: SOUNDS, ...(tuning.maxBodies === undefined ? {} : { debris: { maxBodies: tuning.maxBodies } }) });
+        const d = new Destruction(ctx, authoredStructure(boxes, { seed: SEEDS[name] ?? 1 }), { sounds: SOUNDS, smokeBoxes, ...(tuning.maxBodies === undefined ? {} : { debris: { maxBodies: tuning.maxBodies } }) });
         scene.add(d.object);
         const off = d.systems().map((s) => entities.addSystem(s));
         d.events.on('hit', (h) => hurt(h.eid, h.momentum * DEBRIS_DAMAGE));
-        d.events.on('reshape', (r) => nav?.invalidate(r.min, r.max));
+        d.events.on('reshape', (r) => {
+          for (const box of r.regions ?? [r]) nav?.invalidate(box.min, box.max);
+        });
         if (listening) d.listen(true);
         structures.set(name, d);
         owned.set(name, () => {
@@ -337,7 +340,7 @@ export function sliceScene(onApi: (api: SliceApi) => void, demo: SliceDemo = 'ya
         if (weapon === 'rifle') {
           const bot = bots.find((b) => b.alive && b.eid === hit.eid);
           if (bot) hurt(bot.eid, 34);
-          else Destruction.of(entities, hit.eid)?.damage(hit.part, 1, dir);
+          else Destruction.of(entities, hit.eid)?.damage(hit.part, 1, dir, point);
           return;
         }
         explodeAt(point.addScaledVector(normal, -0.2), normal);

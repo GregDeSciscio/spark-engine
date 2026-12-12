@@ -355,7 +355,7 @@ export async function loadStreetLevel(deps: StreetLevelDeps, url = '/levels/stre
   reinforcements.sort((a, b) => a.order - b.order);
 
   const builtAt = performance.now();
-  const structures = new Structures(deps, { boxes: level.destructibles, breachable, geometry: boxGeometry(navBoxes), navBounds: STREET_NAV_BOUNDS, sounds: deps.sounds, hooks: deps.hooks });
+  const structures = new Structures(deps, { boxes: level.destructibles, breachable, geometry: boxGeometry(navBoxes), smokeBoxes: navBoxes, navBounds: STREET_NAV_BOUNDS, sounds: deps.sounds, hooks: deps.hooks });
   bag.add(structures);
   const navigation = structures.navigation;
   const stats = navigation.stats();

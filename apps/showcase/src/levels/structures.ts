@@ -43,6 +43,7 @@ export interface StructuresOptions {
   readonly breachable: ReadonlySet<string>;
   /** The level's static walkable geometry, for the navmesh's tiles. */
   readonly geometry: NavGeometry;
+  readonly smokeBoxes?: readonly NavBox[];
   readonly navBounds: NavBounds;
   readonly sounds?: DestructionSounds | undefined;
   readonly hooks: StructureHooks;
@@ -135,7 +136,7 @@ export class Structures {
   private build(name: string, boxes: readonly PieceBox[], save: DestructionSave | null): Built {
     const { entities, scene } = this.deps;
     const own = STRUCTURES[name] ?? { seed: 1 };
-    const d = new Destruction(this.deps, authoredStructure(boxes, { seed: own.seed }), { layer: 'world', ...(own.blastPressure ? { blastPressure: own.blastPressure } : {}), ...(this.options.sounds ? { sounds: this.options.sounds } : {}) });
+    const d = new Destruction(this.deps, authoredStructure(boxes, { seed: own.seed }), { layer: 'world', smokeBoxes: this.options.smokeBoxes, ...(own.blastPressure ? { blastPressure: own.blastPressure } : {}), ...(this.options.sounds ? { sounds: this.options.sounds } : {}) });
     scene.add(d.object);
     const off = d.systems().map((s) => entities.addSystem(s));
     const { hooks } = this.options;
@@ -143,7 +144,8 @@ export class Structures {
     d.events.on('land', (l) => hooks.land(l.at, l.mass, l.speed, name));
     // The navmesh hears where the structure changed; the first build has no navmesh yet, and needs none.
     d.events.on('reshape', (r) => {
-      if (!this.disposed) this.navigation.invalidate(r.min, r.max);
+      if (this.disposed) return;
+      for (const box of r.regions ?? [r]) this.navigation.invalidate(box.min, box.max);
     });
     if (save) d.restore(save);
     this.byStructure.set(d, name);
@@ -286,10 +288,10 @@ export class Structures {
   }
 
   /** A round struck chunk `part` of the structure `eid` belongs to: three pop it loose. Returns whether `eid` is one. */
-  damage(eid: Entity, part: number, direction: Vec3Like): boolean {
+  damage(eid: Entity, part: number, direction: Vec3Like, point?: Vec3Like): boolean {
     const s = this.of(eid);
     if (!s) return false;
-    s.d.damage(part, 1, direction);
+    s.d.damage(part, 1, direction, point);
     return true;
   }
 

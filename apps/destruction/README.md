@@ -16,6 +16,7 @@ pnpm dev:destruction        # (root) or `pnpm dev` here: http://localhost:5186  
 pnpm test                   # (root) the engine's StrainSolver, StrainFactor, DestructionDebris, Rebar, DestructionSmoke and Destruction suites, and this app's arena and sound tests
 pnpm bench:solver           # (root) solver costs by building size (3–12 storeys) and cascades against an always-refactor reference → tools/benchmarks/solver-results.md
 pnpm capture      # headless stills (fixed clock) + a real-time perf run → captures/
+pnpm check:materials # WebGPU comparison, bending, lighting and dust lifetime checks with stills in captures/upgrade/
 pnpm check:input  # real keyboard and mouse events against the live sandbox, audio unlock, the air bed, every sound take decoding
 pnpm soak         # 90 s of randomized real-mouse play: NaNs, runaway speeds, throws caught, budgets, live-heap growth, frame-rate floor (--profile for a CPU profile)
 pnpm feel         # real-time responsiveness: click → blast (visual and audio), drag → look, frame pacing in play, recorded to captures/feel/session.webm (--profile: where the collapse frames go)
@@ -30,7 +31,19 @@ pnpm blur         # motion blur on against off at preset=ultra, camera still (a 
 
 The commands without a "(root)" run in `apps/destruction`.
 
-Controls: WASD to fly, Space/C up/down, Shift to hurry.
+### Compare materials
+
+Open [the six-panel comparison](http://localhost:5186/?materials=1) after starting the sandbox. Press **T** to apply the same impact to concrete, brick, wood, glass, steel and plaster. Press **H** to see stress and **R** to reset. The panels have equal dimensions. Their masses, fracture patterns, joint strengths, impact thresholds and debris effects depend on the material.
+
+Press **B** repeatedly for a close view of the steel panel. Each press strikes the same area. **L** toggles a cool work light beside the panel. **T** returns to the full view and tests all six panels, including any damage already done. Backquote displays the effects counters.
+
+Fine debris uses WebGPU compute for flight, drag, bounce and friction, with a floor height sampled at emission. The CPU gravel layer leaves larger stones behind. Dust integrates light through a drifting 3D density field up to the opaque scene depth. Each scene shares a bounded pool of volumes, which follow ambient light, the strongest directional light and the two strongest nearby point lights. Both GPU effects require WebGPU. On the fallback renderer, persistent chips, steel deformation and rigid rubble still work.
+
+The HUD counts a shatter when the first group actually breaks away. Secondary splits are included in that total. The collapse tool also reports how often the body budget constrained further subdivision. Damage can weaken a joint before a piece comes loose.
+
+### Controls
+
+WASD to fly, Space/C up/down, Shift to hurry.
 - **Left-click** fires at the cursor.
 - **Right-drag** looks around.
 - **F** switches to mouse look with a crosshair; left-click then fires at the crosshair.
@@ -38,7 +51,7 @@ Controls: WASD to fly, Space/C up/down, Shift to hurry.
 | Key | Action |
 |---|---|
 | **1** | Rocket |
-| **2** | Rifle (three hits pop a chunk) |
+| **2** | Rifle (three hits for standard concrete) |
 | **3** | Breach charge |
 | **4** | Smoke grenade |
 | **5** | Gas grenade |
@@ -259,4 +272,4 @@ The collapse heaps differently: walls fold down in large panels instead of hangi
 - ~~`debris.ts` and `hinges.ts` drive Rapier directly (`physics.raw`).~~ Gone: the engine's handle layer (ADR-010) has convex shapes, compound bodies, ropes and shape queries, and the runtime is an engine subsystem (ADR-011).
 - ~~The buildings are procedural.~~ The sandbox's still are, but a level can now author them: `spark.type = destructible` boxes become a structure through `authoredStructure` (`apps/slice`, `tools/level-authoring/yard.py`).
 - The sound takes are checked for signature and in-game mix but not yet heard by a person (the synthesized set they replace was). Gas does no damage, since there is no player.
-- Broken faces are flat: their relief is shading, not geometry, and soot is one shade per chunk rather than a decal.
+- Broken faces have geometric relief on the render mesh. Bent steel uses a convex envelope for each cell, so collision bridges small concave folds. The strain solver keeps its original attachment graph and mass distribution until a bond breaks.

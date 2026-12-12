@@ -196,6 +196,7 @@ export class StrainSolver {
   readonly connAlive: Uint8Array;
   /** Utilization of each connection in the intact structure. */
   readonly baseline: Float64Array;
+  private readonly reserve: Float32Array;
   /** Utilization from the latest solve. */
   readonly utilization: Float64Array;
   /** Connections touching each node. */
@@ -267,6 +268,7 @@ export class StrainSolver {
     this.live = n;
     this.connAlive = new Uint8Array(m).fill(1);
     this.baseline = new Float64Array(m);
+    this.reserve = new Float32Array(m).fill(1);
     this.utilization = new Float64Array(m);
     this.displacement = new Float64Array(n * 6);
     this.rhs = new Float64Array(n * 6);
@@ -443,6 +445,23 @@ export class StrainSolver {
     return { ...result, broken: [], detached: [], stable: true, worst: 0 };
   }
 
+  /** Damage reduces the remaining margin of every adjoining bond. The intact
+   * baseline and the elastic factor stay valid until a bond actually breaks. */
+  weaken(node: number, damage: number): void {
+    if (!this.nodeAlive[node]) return;
+    const remaining = Math.max(0.25, 1 - damage);
+    for (const c of this.incident[node]!) {
+      if (!this.connAlive[c] || this.reserve[c]! <= remaining) continue;
+      this.reserve[c] = remaining;
+      this.touch(c);
+    }
+  }
+
+  /** Restore previously failed contacts after recording the intact baseline. */
+  sever(contacts: readonly number[]): void {
+    for (const c of contacts) if (this.connAlive[c]) this.cut(c);
+  }
+
   /** Destroy chunks outright (blown apart, shot away). Their connections go with them. */
   remove(nodes: Iterable<number>): void {
     for (const v of nodes) {
@@ -550,7 +569,7 @@ export class StrainSolver {
     const overX: number[] = [];
     const consider = (c: number): void => {
       if (!this.connAlive[c]) return;
-      const excess = (this.utilization[c]! - this.baseline[c]!) / breakOffset;
+      const excess = (this.utilization[c]! - this.baseline[c]!) / (breakOffset * this.reserve[c]!);
       if (excess > worst) worst = excess;
       if (excess > 1) {
         overC.push(c);
@@ -639,7 +658,7 @@ export class StrainSolver {
     out.fill(0);
     for (let c = 0; c < this.data.connCount; c++) {
       if (!this.connAlive[c]) continue;
-      const h = Math.max(0, (this.utilization[c]! - this.baseline[c]!) / this.options.breakOffset);
+      const h = Math.max(0, (this.utilization[c]! - this.baseline[c]!) / (this.options.breakOffset * this.reserve[c]!));
       const a = this.data.connA[c]!;
       const b = this.data.connB[c]!;
       if (h > out[a]!) out[a] = h;
@@ -1258,7 +1277,7 @@ export class StrainSolver {
       const A = area[c]!;
       const axialTerm = axial > 0 ? axial / (A * s.tension) : -axial / (A * s.compression);
       const torsionStress = (Math.abs(torsion) * this.rmax[c]!) / (i1 + i2);
-      this.utilization[c] = axialTerm + shear / (A * s.shear) + torsionStress / s.shear + bend / s.bending;
+      this.utilization[c] = (axialTerm + shear / (A * s.shear) + torsionStress / s.shear + bend / s.bending) / (this.data.strength?.[c] ?? 1);
     }
     let rNorm = 0;
     let kNorm = 0;
@@ -1278,7 +1297,7 @@ export class StrainSolver {
     const s = this.options.strengths;
     const axialTerm = l.axial > 0 ? l.axial / (A * s.tension) : -l.axial / (A * s.compression);
     const shearTerm = l.shear / (A * s.shear) + l.torsionStress / s.shear;
-    return axialTerm + shearTerm + l.bendingStress / s.bending;
+    return (axialTerm + shearTerm + l.bendingStress / s.bending) / (this.data.strength?.[c] ?? 1);
   }
 
   private readonly scratch: ConnectionLoads = { axial: 0, shear: 0, torsion: 0, bending: 0, bendingStress: 0, torsionStress: 0 };

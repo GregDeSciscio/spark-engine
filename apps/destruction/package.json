@@ -10,6 +10,7 @@
     "build:portfolio": "tsc -b && vite build --mode portfolio --outDir ../../../portfolio/public/games/spark-destruction --emptyOutDir",
     "preview": "vite preview",
     "capture": "node tools/capture.mjs",
+    "check:materials": "node tools/materials.mjs",
     "check:input": "node tools/input-check.mjs",
     "soak": "node tools/soak.mjs",
     "feel": "node tools/feel.mjs",

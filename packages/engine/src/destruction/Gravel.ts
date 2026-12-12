@@ -1,3 +1,4 @@
+import { DESTRUCTION_MATERIALS, type DestructionMaterial } from './core/materials';
 import * as THREE from 'three/webgpu';
 import type { Random } from '../core/Random';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
@@ -38,6 +39,7 @@ export class GravelField {
   private readonly floor = new Float32Array(CAPACITY);
   private readonly size = new Float32Array(CAPACITY);
   private readonly spin = new Float32Array(CAPACITY * 3);
+  private readonly aspects = new Float32Array(CAPACITY * 2);
   private readonly moving = new Uint8Array(CAPACITY);
   private next = 0;
   private live = 0;
@@ -81,7 +83,7 @@ export class GravelField {
    * starts inside a chunk (a blast point is in the wall it hit) first meets
    * that chunk from the inside: such hits are skipped and the ray goes on.
    */
-  private floorBelow(x: number, y: number, z: number): number {
+  floorBelow(x: number, y: number, z: number): number {
     let top = y;
     for (let tries = 0; tries < 6; tries++) {
       this.rayFrom.x = x;
@@ -99,14 +101,18 @@ export class GravelField {
   /** Stones thrown this frame (a big collapse shatters dozens of bodies at once). */
   private spawnedThisFrame = 0;
 
+  /** GPU chips use the same support sample as the persistent stones. */
+  onBurst?: (at: THREE.Vector3, count: number, floorY: number, dir: THREE.Vector3 | null) => void;
+
   /** Throw `count` stones from `at`, spreading out at up to `speed` m/s around `dir` (default: up and out). */
-  spawn(at: THREE.Vector3, count: number, speed: number, dir: THREE.Vector3 | null = null, sizeScale = 1): void {
+  spawn(at: THREE.Vector3, count: number, speed: number, dir: THREE.Vector3 | null = null, sizeScale = 1, material: DestructionMaterial = 'concrete'): void {
     count = Math.min(count, MAX_PER_FRAME - this.spawnedThisFrame);
     if (count <= 0) return;
     this.spawnedThisFrame += count;
     // One ray per burst: every stone in it lands on the surface below the burst for now; the
     // background re-check drops any whose patch of floor isn't really there.
     const floor = this.floorBelow(at.x, at.y + 0.2, at.z);
+    this.onBurst?.(at, count, floor, dir);
     for (let n = 0; n < count; n++) {
       const i = this.next;
       this.next = (this.next + 1) % CAPACITY;
@@ -125,9 +131,18 @@ export class GravelField {
       this.spin[o + 1] = (this.random.next() - 0.5) * 12;
       this.spin[o + 2] = (this.random.next() - 0.5) * 12;
       this.size[i] = (0.035 + this.random.next() ** 2 * 0.11) * sizeScale;
+      // Larger chips bridge the scale between grit and rigid chunks.
+      const chip = i % 7 === 0;
+      this.aspects[i * 2] = material === 'wood' ? 2.9 : chip ? 1.85 : 1;
+      this.aspects[i * 2 + 1] = material === 'glass' || material === 'steel' ? 0.16 : chip ? 0.48 : 0.85;
+      this.c.setHex(DESTRUCTION_MATERIALS[material].core).multiplyScalar(0.72 + ((i * 71) % 101) * 0.006);
+      this.mesh.setColorAt(i, this.c);
       this.floor[i] = floor;
       this.moving[i] = 1;
     }
+    this.mesh.instanceColor!.addUpdateRange(((this.next - count + CAPACITY) % CAPACITY) * 3, Math.min(count, CAPACITY - ((this.next - count + CAPACITY) % CAPACITY)) * 3);
+    if (this.next > 0 && this.next < count) this.mesh.instanceColor!.addUpdateRange(0, this.next * 3);
+    this.mesh.instanceColor!.needsUpdate = true;
     this.mesh.count = this.live;
   }
 
@@ -135,7 +150,7 @@ export class GravelField {
     this.spawnedThisFrame = 0;
     let changed = false;
     // A slice of the resting stones per frame: if the surface under one has gone, it falls to the next.
-    for (let n = 0; n < 120 && this.live > 0; n++) {
+    for (let n = 0; n < Math.min(120, this.live); n++) {
       const i = (this.checkCursor = (this.checkCursor + 1) % this.live);
       if (this.moving[i]) continue;
       const o = i * 3;
@@ -166,7 +181,7 @@ export class GravelField {
       }
       const t = this.moving[i] ? time : 0;
       this.e.set(this.spin[o]! * t + i, this.spin[o + 1]! * t + i * 1.3, this.spin[o + 2]! * t);
-      this.mesh.setMatrixAt(i, this.m.compose(this.p.set(this.pos[o]!, this.pos[o + 1]!, this.pos[o + 2]!), this.q.setFromEuler(this.e), this.s.set(r, r, r)));
+      this.mesh.setMatrixAt(i, this.m.compose(this.p.set(this.pos[o]!, this.pos[o + 1]!, this.pos[o + 2]!), this.q.setFromEuler(this.e), this.s.set(r * this.aspects[i * 2]!, r * this.aspects[i * 2 + 1]!, r)));
     }
     if (changed) this.mesh.instanceMatrix.needsUpdate = true;
   }

@@ -119,7 +119,7 @@ export interface ImpactsDeps extends EffectsDeps {
   readonly worldMeshes: ReadonlyMap<Entity, THREE.Mesh>;
   readonly sfx: MissionAudio;
   /** The level's destructible structures: a round that strikes one chips its chunk (`levels/structures.ts`). */
-  readonly structures?: { damage(eid: Entity, part: number, direction: THREE.Vector3): boolean } | null | undefined;
+  readonly structures?: { damage(eid: Entity, part: number, direction: THREE.Vector3, point: THREE.Vector3): boolean } | null | undefined;
 }
 
 function impactMaterial(): THREE.MeshStandardNodeMaterial {
@@ -154,7 +154,7 @@ export class Impacts {
    */
   world(point: THREE.Vector3, normal: THREE.Vector3, eid: Entity, part = -1, direction?: THREE.Vector3): void {
     const { random, worldMeshes, vfx, sfx } = this.deps;
-    if (part >= 0 && direction) this.deps.structures?.damage(eid, part, direction);
+    if (part >= 0 && direction) this.deps.structures?.damage(eid, part, direction, point);
     const mesh = worldMeshes.get(eid);
     if (mesh) {
       this.decals.spawn({

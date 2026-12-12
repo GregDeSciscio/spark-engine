@@ -23,6 +23,8 @@ export interface StrainInit {
 
 export type StrainRequest =
   | { type: 'init'; data: StructureData }
+  | { type: 'weaken'; node: number; damage: number }
+  | { type: 'sever'; contacts: number[] }
   | { type: 'remove'; nodes: number[] }
   | { type: 'load'; loads: NodeLoad[] }
   | { type: 'step'; heat: boolean; transient: NodeLoad[] };
@@ -46,6 +48,14 @@ export class StrainRunner {
     this.solver = new StrainSolver(data);
     const r = this.solver.init();
     return { timing: r.timing, lBlocks: r.factor?.lBlocks ?? 0, dof: r.dof };
+  }
+
+  weaken(node: number, damage: number): void {
+    this.solver?.weaken(node, damage);
+  }
+
+  sever(contacts: readonly number[]): void {
+    this.solver?.sever(contacts);
   }
 
   remove(nodes: readonly number[]): void {
@@ -74,6 +84,12 @@ export class StrainRunner {
     switch (msg.type) {
       case 'init':
         return { type: 'init', info: this.init(msg.data) };
+      case 'weaken':
+        this.weaken(msg.node, msg.damage);
+        return null;
+      case 'sever':
+        this.sever(msg.contacts);
+        return null;
       case 'remove':
         this.remove(msg.nodes);
         return null;

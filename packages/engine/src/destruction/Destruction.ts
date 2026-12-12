@@ -10,12 +10,14 @@ import type { Entity, EntityWorld } from '../ecs/EntityWorld';
 import { SideTable } from '../ecs/SideTable';
 import type { System } from '../ecs/System';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
-import type { BodyHandle, JointHandle, QuatLike, ShapeDesc, Vec3Like } from '../physics/types';
+import type { BodyHandle, ColliderInfo, JointHandle, QuatLike, ShapeDesc, Vec3Like } from '../physics/types';
 import type { ParticleSystem } from '../vfx/ParticleSystem';
 import { budgetsOf } from './Budget';
-import { ChunkMesh } from './ChunkMesh';
+import { ChunkMesh, type SurfaceMark } from './ChunkMesh';
+import { SteelPlate } from './Steel';
 import { Destructible } from './components';
 import { findConnections, type Connection } from './core/connections';
+import { profile } from './core/materials';
 import type { Piece } from './core/pieces';
 import type { NodeLoad } from './core/strain';
 import { buildStructure } from './core/structure';
@@ -24,7 +26,7 @@ import { DestructionFx, type Heard } from './DestructionFx';
 import { GravelField } from './Gravel';
 import { DEFAULT_HINGES, Hinges, type HingeOptions } from './Hinges';
 import { Rebar } from './Rebar';
-import { SmokeSystem, type SmokeKind } from './Smoke';
+import { SmokeSystem, type SmokeBox, type SmokeKind } from './Smoke';
 import type { DestructionSounds } from './sounds';
 import { InlineStrainHost, StrainWorkerPool, WorkerStrainHost, type StrainHost, type StrainInit, type StrainStep } from './strain/StrainHost';
 
@@ -36,6 +38,30 @@ import { InlineStrainHost, StrainWorkerPool, WorkerStrainHost, type StrainHost, 
  * the step guard, then chunk matrices, rebar, ropes, smoke and gravel.
  */
 export const DESTRUCTION_ORDER = { fixed: 80, late: 990 } as const;
+
+const iterationPools = new WeakMap<PhysicsWorld, { base: number; applied: number; requests: Set<{ min: number }> }>();
+
+/** Checkpoint reload builds replacements before releasing their predecessors. */
+function holdIterations(world: PhysicsWorld, min: number): () => void {
+  const current = world.solverIterations;
+  const pool = iterationPools.get(world) ?? { base: current, applied: current, requests: new Set<{ min: number }>() };
+  iterationPools.set(world, pool);
+  const request = { min };
+  const update = (): void => {
+    if (world.solverIterations !== pool.applied) pool.base = world.solverIterations;
+    let target = pool.base;
+    for (const r of pool.requests) target = Math.max(target, r.min);
+    if (world.solverIterations !== target) world.solverIterations = target;
+    pool.applied = target;
+  };
+  pool.requests.add(request);
+  update();
+  return () => {
+    pool.requests.delete(request);
+    if (!pool.requests.size) iterationPools.delete(world);
+    update();
+  };
+}
 
 /** What `Destruction` takes from the scene context; a `SceneContext` fits. */
 export interface DestructionDeps {
@@ -144,6 +170,8 @@ export interface DestructionOptions {
    * Rapier's 4; at 4 a hinge rig shook and a 269 ms step was seen). Default 6.
    */
   solverIterations?: number | undefined;
+  /** Static walls, floors and other solids that stop clouds. */
+  smokeBoxes?: readonly SmokeBox[] | undefined;
   debris?: DebrisOptions | undefined;
   hinges?: HingeOptions | undefined;
 }
@@ -176,14 +204,14 @@ export interface DestructionEvents extends Record<string, unknown> {
    * into rubble, or fell out of it. A navmesh rebuilds there (`Navigation.invalidate`), from
    * `navGeometry`. Checked four times a second.
    */
-  reshape: { min: THREE.Vector3; max: THREE.Vector3 };
+  reshape: { min: THREE.Vector3; max: THREE.Vector3; regions?: readonly THREE.Box3[] };
 }
 
 /**
  * A structure's destroyed state as plain data (JSON as it is), for a checkpoint: `save()` it, and
  * `restore()` it on the same structure built afresh. Chunks gone, rubble where it lay, loose
  * debris where it was and moving as it was, the glue Strain broke, chunks' hits and soot. Not
- * kept: hinges and nets (what hung lets go and falls), smoke, gravel and dents. Strain checks the
+ * kept: hinges and nets (what hung lets go and falls), smoke and gravel. Strain checks the
  * restored structure again, without the loads that were resting on it.
  */
 export interface DestructionSave {
@@ -196,6 +224,10 @@ export interface DestructionSave {
   readonly hits: Array<[number, number]>;
   /** [chunk, soot 0-1] for chunks that have any. */
   readonly soot: Array<[number, number]>;
+  /** Local surface marks and permanent plate offsets. Older checkpoints omitted these. */
+  readonly marks?: [number, boolean, SurfaceMark][];
+  readonly steel?: [number, number[]][];
+  readonly dents?: Array<[number, number, number, number]>;
   /**
    * What Strain had cut loose that had not yet become bodies (a few groups a step come loose while a
    * collapse is under way): they come loose after a restore too. Missing from a save made before it was kept.
@@ -221,6 +253,7 @@ export interface DestructionStats {
   bodies: number;
   sleeping: number;
   debris: Debris['counters'];
+  effects: { chipBursts: number; dustVolumes: number; marks: number; bentCells: number };
   flings: Fling[];
   sinks: Sink[];
   hinges: { live: number; links: number; formed: number; torn: number };
@@ -267,6 +300,12 @@ interface Resolved {
 }
 
 const tables = new WeakMap<EntityWorld, SideTable<Destruction>>();
+const sampledStep = new WeakMap<PhysicsWorld, number>();
+interface Contact {
+  a: ColliderInfo;
+  b: ColliderInfo;
+  force: Vec3Like;
+}
 /**
  * Per entity world: the effects every structure in it shares (the emitters, the flash, the sounds) and
  * the structures holding them, the first of which hosts their object and updates them. One set per
@@ -343,7 +382,7 @@ export class Destruction implements Disposable {
   private readonly random: Random;
   private readonly o: Resolved;
   private readonly host: StrainHost;
-  private readonly previousIterations: number;
+  private readonly releaseIterations: () => void;
   /** Contact bookkeeping on this side: which glue Strain broke, and every contact per chunk. */
   private readonly broken: Uint8Array;
   private readonly contactsOf: number[][];
@@ -384,15 +423,16 @@ export class Destruction implements Disposable {
   private readonly detachQueue: number[][] = [];
   private blastAfterDetach = false;
   /** Hanging loads last sent to Strain, per standing chunk. */
+  private readonly contacts: Contact[] = [];
   private readonly sentLoads = new Map<number, number>();
   /**
    * Loose bodies resting on standing chunks: what each pressed down on them (N per chunk), raw
    * as last read and as it counts, from the last step it was awake (asleep, its contacts are not
    * solved and say nothing). `marker` is one of its chunks, to follow it into the rubble.
    */
-  private readonly resting = new Map<BodyHandle, { marker: number; raw: Map<number, number>; load: Map<number, number> }>();
+  private readonly resting = new Map<BodyHandle, { marker: ColliderInfo; raw: Map<number, number>; load: Map<number, number> }>();
   /** What bodies that settled on the structure press on it, by one of their chunks, while that stays rubble. */
-  private readonly settledOn = new Map<number, Map<number, number>>();
+  private readonly settledOn = new Map<ColliderInfo, Map<number, number>>();
   /** Resting weight (N) per standing chunk as last sent to Strain: what crushes it if it breaks. */
   private readonly restOn = new Map<number, number>();
   /** Loose bodies and rubble chunks squeezed past `squeezeRatio` at the last read: a second read in a row crushes them. */
@@ -401,10 +441,15 @@ export class Destruction implements Disposable {
   /** Each chunk as a navmesh last saw it (`NAV_*`), and each rubble chunk's world box then (6 per chunk). */
   private readonly navClass: Uint8Array;
   private readonly navBox: Float32Array;
-  private readonly reshapeBox = new THREE.Box3();
+  private readonly navDirty = new Set<number>();
   /** Debris body and watched entity pairs touching, by `eid:body`, and the tick each was last seen (`detectHits`). */
   private readonly touching = new Map<string, number>();
-  /** Dents per standing chunk: how far it has been shoved, and which way (accumulates, capped). */
+  /** Per-instance geometry for collision, rendering and navigation. */
+  private readonly hasSteel: boolean;
+  private readonly geometry: Piece[];
+  private readonly plates = new Map<number, SteelPlate>();
+  private readonly bent = new Set<number>();
+  private readonly impacts = new Map<number, THREE.Vector3>();
   private readonly dents = new Map<number, THREE.Vector3>();
   private disposed = false;
 
@@ -481,7 +526,10 @@ export class Destruction implements Disposable {
       gravity: options.gravity ?? Math.abs(deps.physics.gravity.y),
       solverIterations: options.solverIterations ?? 6,
     };
-    const pieces = structure.pieces;
+    // Replacing an individual bent cell must not modify the authored template or another world.
+    const pieces = [...structure.pieces];
+    this.geometry = pieces;
+    this.hasSteel = pieces.some((piece) => piece.material === 'steel');
     pieces.forEach((p, i) => {
       if (p.id !== i) throw new Error(`Destruction: piece ids must be 0..n-1 in order (got ${p.id} at ${i})`);
     });
@@ -497,15 +545,14 @@ export class Destruction implements Disposable {
 
     this.entity = this.entities.create([Destructible, { chunks: pieces.length, standing: pieces.length, loose: 0 }]);
     tableOf(this.entities).set(this.entity, this);
-    this.previousIterations = this.physics.solverIterations;
-    if (this.previousIterations < this.o.solverIterations) this.physics.solverIterations = this.o.solverIterations;
+    this.releaseIterations = holdIterations(this.physics, this.o.solverIterations);
 
     // The effects are the entity world's, shared by its structures (`sharedFx`); the fork is taken either
     // way, so every structure's later streams stay what they were.
     const fxRandom = this.random.fork();
     let fx = sharedFx.get(this.entities);
     if (!fx) {
-      fx = { fx: new DestructionFx({ entities: this.entities, vfx: deps.vfx, audio: deps.audio, random: fxRandom }), holders: [], sounds: false };
+      fx = { fx: new DestructionFx({ entities: this.entities, vfx: deps.vfx, audio: deps.audio, random: fxRandom, scale: deps.quality?.debrisBudget ?? 1 }), holders: [], sounds: false };
       sharedFx.set(this.entities, fx);
       this.object.add(fx.fx.object);
     }
@@ -515,10 +562,10 @@ export class Destruction implements Disposable {
       fx.sounds = true;
     }
     this.fx = fx.fx;
-    this.chunks = new ChunkMesh(pieces);
+    this.chunks = new ChunkMesh(pieces, 1, connections);
     this.object.add(this.chunks.mesh);
     // Steel out of broken concrete, riding on the chunks, and the bars hanging pieces hang by.
-    this.rebar = new Rebar(connections);
+    this.rebar = new Rebar(connections, 7, pieces);
     this.object.add(this.rebar.stubs, this.rebar.spans);
     this.chunks.onMove = (p, m) => this.rebar.follow(p, m);
     // Every structure in the physics world draws on the same budgets: a level's buildings share what Rapier can afford.
@@ -529,9 +576,10 @@ export class Destruction implements Disposable {
     const hingeOptions = { ...options.hinges, maxLinks: options.hinges?.maxLinks ?? Math.round(DEFAULT_HINGES.maxLinks * scale) };
     this.debris = new Debris(this.physics, this.entity, pieces, debrisOptions, this.random.fork(), budgets.bodies);
     this.hinges = new Hinges(this.debris, connections, pieces, hingeOptions, budgets.links);
-    this.smokes = new SmokeSystem(this.debris, pieces);
+    this.smokes = new SmokeSystem(this.debris, pieces, options.smokeBoxes);
     this.object.add(this.smokes.object);
     this.gravel = new GravelField(this.physics, this.random.fork());
+    this.gravel.onBurst = (at, count, floor, dir) => this.fx.chips(at, count, floor, dir);
     this.object.add(this.gravel.mesh);
 
     this.broken = new Uint8Array(connections.length);
@@ -572,6 +620,7 @@ export class Destruction implements Disposable {
   /** The debris callbacks: what the layers tell each other, the fx and the game. */
   private wire(): void {
     const { debris, hinges, chunks, fx, pieces, connections } = this;
+    debris.onChange = (p) => this.navDirty.add(p);
     debris.onTrapped = (body) => hinges.release(body);
     debris.letGo = (body) => hinges.release(body);
     debris.canPile = (id) => {
@@ -598,15 +647,16 @@ export class Destruction implements Disposable {
       this.smokes.blast(at, 2);
       this.events.emit('buckle', { at, mass, pieces: crushed });
     };
-    debris.onShatter = (shards) => {
+    debris.onShatter = (shards, secondary, source) => {
       const first = shards[0];
       let mass = 0;
       for (const p of shards) mass += pieces[p]!.mass;
       if (first !== undefined) {
         const c = pieces[first]!.centroid;
         const at = new THREE.Vector3(c[0], c[1], c[2]).applyMatrix4(debris.restToWorld(first, this.restM));
-        fx.shatter(at, mass);
-        this.gravel.spawn(at, Math.min(70, Math.round(mass / 250)), 2.5);
+        const material = pieces[first]!.material;
+        fx.shatter(at, mass, material);
+        this.gravel.spawn(at, Math.min(70, Math.max(3, Math.round(mass / 200))), 2.5, null, secondary ? 1.5 : 1.1, material);
         // Debris crashing down pushes smoke and gas out of the way.
         this.smokes.blast(at, 2);
         this.events.emit('shatter', { at, mass, pieces: shards });
@@ -614,8 +664,8 @@ export class Destruction implements Disposable {
       // The impact that broke it up snaps the steel tying it to its neighbours too. Kept, those links
       // held an eight-storey tower up after its ground storey went: each counts only its neighbour's
       // weight, never the storeys above, so the net stood like a frame.
-      const body = first === undefined ? null : debris.bodyOf(first);
-      if (body !== null) hinges.release(body);
+      hinges.release(source);
+      if (secondary) return;
       // The glue inside a slab that hit the ground becomes a weak net: it drapes before it tears.
       const set = new Set(shards);
       hinges.add(
@@ -819,6 +869,7 @@ export class Destruction implements Disposable {
   /** Chunks leave the structure: tell Strain, and queue a cascade (its first step on the next tick). */
   private strainRemove(nodes: number[]): void {
     if (nodes.length === 0) return;
+    this.smokes.markDirty();
     this.host.remove(nodes);
     this.queueStep();
     this.ticksSinceStep = this.o.cascadeTicks;
@@ -840,6 +891,65 @@ export class Destruction implements Disposable {
   }
 
   /**
+   * The physics queue drains once. Route each pair before any structure changes its colliders
+   * or updates its incoming velocities. Resting loads only need samples on their own cadence.
+   */
+  private sampleContacts(dt: number): void {
+    const { physics, entities } = this;
+    const table = tables.get(entities);
+    if (!table || sampledStep.get(physics) === physics.steps) return;
+    if (table.size === 1 && !this.hasSteel && (this.tick + 1) % this.o.loadTicks !== 0) return;
+    sampledStep.set(physics, physics.steps);
+    physics.contactForces((a, b, force) => {
+      const ia = physics.bodies.info(a);
+      const ib = physics.bodies.info(b);
+      if (!ia || !ib) return;
+      const left = table.get(ia.owner);
+      const right = table.get(ib.owner);
+      const sendLeft = left && (left.tick + 1) % left.o.loadTicks === 0;
+      const sendRight = right && right !== left && (right.tick + 1) % right.o.loadTicks === 0;
+      if (sendLeft || sendRight) {
+        const contact = { a: ia, b: ib, force: { x: force.x, y: force.y, z: force.z } };
+        if (sendLeft) left.contacts.push(contact);
+        if (sendRight) right.contacts.push(contact);
+      }
+      if (!left || !right) return;
+      // The normal collapse path already models a structure landing on itself.
+      // Steel also needs short contact impulses to leave a permanent bend.
+      if (left === right) {
+        if (!left.hasSteel) return;
+        const target = ia.body === left.debris.building ? ia : ib;
+        if (left.pieces[target.part]?.material !== 'steel') return;
+      }
+      if (ia.body === left.debris.building) left.takeImpact(ia.part, right, ib.body, force, -1, dt);
+      if (ib.body === right.debris.building) right.takeImpact(ib.part, left, ia.body, force, 1, dt);
+    });
+  }
+
+  /** A neighbouring structure's debris can load a wall sideways, even between resting samples. */
+  private takeImpact(node: number, source: Destruction, body: BodyHandle, force: Vec3Like, sign: number, dt: number): void {
+    const came = source.debris.incoming(body);
+    if (!came || this.debris.state[node] !== STANDING) return;
+    const magnitude = Math.hypot(force.x, force.y, force.z);
+    if (magnitude * dt < this.o.hitMomentum || !magnitude) return;
+    const v = came.velocity;
+    const speed = sign * (v.x * force.x + v.y * force.y + v.z * force.z) / magnitude;
+    if (speed < this.o.hitSpeed) return;
+    // Cap a solver spike at the incoming normal momentum over one step.
+    const scale = sign * Math.min(1, came.mass * speed / (dt * magnitude));
+    this.transient.push({ node, fx: force.x * scale, fy: force.y * scale, fz: force.z * scale });
+    if (this.pieces[node]!.material === 'steel') {
+      const impulse = new THREE.Vector3(force.x, force.y, force.z).multiplyScalar(dt * scale);
+      if (impulse.lengthSq() > (this.impacts.get(node)?.lengthSq() ?? 0)) this.impacts.set(node, impulse);
+    }
+    this.queueStep();
+  }
+
+  private isRubble(marker: ColliderInfo): boolean {
+    return marker.part >= 0 && Destruction.of(this.entities, marker.owner)?.debris.state[marker.part] === RUBBLE;
+  }
+
+  /**
    * What loose bodies pressed on standing chunks in the last physics step. A building's top cut
    * loose by Strain sat on the columns whose joints had just failed under it, and stood there: once
    * it was debris its weight was nobody's, so the columns never felt it.
@@ -848,13 +958,10 @@ export class Destruction implements Disposable {
     const { debris } = this;
     const bodies = this.physics.bodies;
     const fresh = new Map<BodyHandle, Map<number, number>>();
-    const markers = new Map<BodyHandle, number>();
+    const markers = new Map<BodyHandle, ColliderInfo>();
     const pressed = new Map<BodyHandle, number>();
     const pressedRubble = new Map<number, number>();
-    this.physics.contactForces((a, b, force) => {
-      const ia = bodies.info(a);
-      const ib = bodies.info(b);
-      if (!ia || !ib) return;
+    for (const { a: ia, b: ib, force } of this.contacts) {
       // How hard each of our loose bodies and rubble chunks is pressed: by its hardest-pressing neighbour.
       const f = Math.hypot(force.x, force.y, force.z);
       for (const i of [ia, ib]) {
@@ -864,20 +971,21 @@ export class Destruction implements Disposable {
       }
       // `a` pushes `b` with `force`: a standing chunk is pressed down by -force.y as `b`, by force.y as `a`.
       const aStands = ia.body === debris.building;
-      if (aStands === (ib.body === debris.building)) return;
+      if (aStands === (ib.body === debris.building)) continue;
       const [piece, other, down] = aStands ? [ia.part, ib, force.y] : [ib.part, ia, -force.y];
-      if (down <= 0 || bodies.type(other.body) !== 'dynamic') return;
+      if (down <= 0 || !bodies.exists(other.body) || bodies.type(other.body) !== 'dynamic') continue;
       let on = fresh.get(other.body);
       if (!on) {
         fresh.set(other.body, (on = new Map()));
-        markers.set(other.body, other.part);
+        markers.set(other.body, other);
       }
       on.set(piece, (on.get(piece) ?? 0) + down);
-    });
+    }
+    this.contacts.length = 0;
     for (const [body, rec] of this.resting) {
       if (fresh.has(body) || (bodies.exists(body) && bodies.isSleeping(body))) continue;
       // Gone into the rubble on the structure: what it pressed with stays while it lies there.
-      if (rec.marker >= 0 && debris.state[rec.marker] === RUBBLE) this.settledOn.set(rec.marker, rec.load);
+      if (this.isRubble(rec.marker)) this.settledOn.set(rec.marker, rec.load);
       this.resting.delete(body);
     }
     for (const [body, raw] of fresh) {
@@ -887,7 +995,7 @@ export class Destruction implements Disposable {
       for (const [p, f] of raw) load.set(p, Math.min(f, prev?.get(p) ?? 0));
       this.resting.set(body, { marker: markers.get(body)!, raw, load });
     }
-    for (const marker of this.settledOn.keys()) if (debris.state[marker] !== RUBBLE) this.settledOn.delete(marker);
+    for (const marker of this.settledOn.keys()) if (!this.isRubble(marker)) this.settledOn.delete(marker);
 
     this.squeeze(pressed, pressedRubble);
   }
@@ -989,6 +1097,38 @@ export class Destruction implements Disposable {
 
   // ---- what a game does to it ------------------------------------------------------------
 
+  private setPlate(id: number, plate: SteelPlate, values: number[]): void {
+    if (values.length !== plate.offsets.length || !values.every((d) => Number.isFinite(d) && Math.abs(d) <= 0.42)) return;
+    const shape = plate.shape(values);
+    if (!this.debris.reshapeSteel(shape)) return;
+    const previous = this.geometry[id]!;
+    plate.offsets.splice(0, values.length, ...values);
+    this.plates.set(id, plate);
+    this.geometry[id] = shape;
+    this.chunks.bend(id, plate);
+    this.bounds.expandByPoint(new THREE.Vector3(...shape.min)).expandByPoint(new THREE.Vector3(...shape.max));
+    // Retain both bounds until navigation has seen the old and new silhouette.
+    const o = id * 6;
+    const box = this.navBox;
+    for (let j = 0; j < 3; j++) {
+      box[o + j] = Math.min(this.bent.has(id) ? box[o + j]! : previous.min[j]!, shape.min[j]!);
+      box[o + j + 3] = Math.max(this.bent.has(id) ? box[o + j + 3]! : previous.max[j]!, shape.max[j]!);
+    }
+    this.bent.add(id);
+    this.navDirty.add(id);
+    this.smokes.markDirty();
+  }
+
+  private bendSteel(piece: Piece, at: THREE.Vector3, direction: THREE.Vector3, radius: number, drive: number): void {
+    for (const id of this.elementChunks.get(piece.element) ?? []) {
+      const cell = this.pieces[id]!;
+      if (cell.material !== 'steel' || this.debris.state[id] !== STANDING) continue;
+      const plate = this.plates.get(id) ?? new SteelPlate(cell);
+      const values = plate.bend(at, direction, radius, drive);
+      if (values) this.setPlate(id, plate, values);
+    }
+  }
+
   /** Shove and tilt a standing chunk (a visual set: it still stands, and Strain decides whether it breaks). */
   private dent(p: number, dir: THREE.Vector3, amount: number): void {
     const v = this.dents.get(p) ?? new THREE.Vector3();
@@ -1015,7 +1155,7 @@ export class Destruction implements Disposable {
    * nearby are shoved. Returns how many chunks it took out.
    */
   explode(point: Vec3Like, radius: number, normal: Vec3Like | null = null): number {
-    if (this.disposed) return 0;
+    if (this.disposed || !Number.isFinite(radius) || radius <= 0) return 0;
     const { debris, chunks, pieces } = this;
     const at = new THREE.Vector3(point.x, point.y, point.z);
     const n = normal ? new THREE.Vector3(normal.x, normal.y, normal.z) : null;
@@ -1024,12 +1164,20 @@ export class Destruction implements Disposable {
     const tmp = new THREE.Vector3();
     const push = new THREE.Vector3();
     const hitList: number[] = [];
+    const bentElements = new Set<number>();
     for (const p of pieces) {
       if (debris.state[p.id] !== STANDING) continue;
       tmp.set(p.centroid[0], p.centroid[1], p.centroid[2]);
       const d = tmp.distanceTo(at);
       if (d > radius * 2.8) continue;
-      if (d > radius) {
+      const reach = radius * Math.min(1.35, 1 / Math.sqrt(profile(p).impact));
+      if (p.material === 'steel' && d < radius * 2 && !bentElements.has(p.element)) {
+        bentElements.add(p.element);
+        const axis = new THREE.Vector3(...p.faces[0]!.normal);
+        if (axis.dot(tmp.clone().sub(at)) < 0) axis.negate();
+        this.bendSteel(p, at, n ? n.clone().negate().normalize() : axis, radius * 2, Math.min(0.36, radius * 0.4));
+      }
+      if (d > reach) {
         // The blast wave: a one-step push on standing chunks around the crater, outward
         // from it and, for a hit from outside, mostly along the way the blast came in.
         const area = Math.cbrt(p.volume) ** 2;
@@ -1038,16 +1186,16 @@ export class Destruction implements Disposable {
         if (n) push.addScaledVector(n, -1.5).normalize();
         this.transient.push({ node: p.id, fx: push.x * f, fy: push.y * f, fz: push.z * f });
         // The ring right around the crater is dented: shoved in and tilted.
-        if (d < radius * 1.9) this.dent(p.id, push, (1 - (d - radius) / (radius * 0.9)) * 0.14);
+        if (d < radius * 1.9 && p.material !== 'steel') this.dent(p.id, push, (1 - (d - reach) / (radius * 1.9 - reach)) * 0.14);
         continue;
       }
       hitList.push(p.id);
-      if (d < radius * 0.45) {
+      if (d < reach * 0.45 && p.material !== 'steel') {
         debris.remove(p.id); // pulverized
         chunks.setVisible(p.id, false);
-        this.gravel.spawn(tmp, 10, 7, tmp.clone().sub(at).normalize(), 1.2);
+        this.gravel.spawn(tmp, 10, 7, tmp.clone().sub(at).normalize(), 1.2, p.material);
       } else {
-        const speed = 9 * (1 - d / radius) + 2;
+        const speed = 9 * (1 - d / reach) + 2;
         debris.detach([p.id], (c) => c.clone().sub(at).normalize().multiplyScalar(speed).add(tmp.set(0, 2, 0)));
       }
     }
@@ -1061,8 +1209,15 @@ export class Destruction implements Disposable {
     // And soot, on what it blew loose and on what still stands round it: black at the crater, gone by 2.5 radii.
     for (const p of pieces) {
       if (debris.state[p.id] === GONE) continue;
-      const d = tmp.set(p.centroid[0], p.centroid[1], p.centroid[2]).distanceTo(at);
-      if (d < radius * 2.5) chunks.scorch(p.id, Math.min(1, 1.25 * (1 - (d - radius * 0.5) / (radius * 2))));
+      tmp.set(...p.centroid);
+      if (debris.state[p.id] !== STANDING) tmp.applyMatrix4(debris.restToWorld(p.id, this.restM));
+      const d = tmp.distanceTo(at);
+      if (d < radius * 2.5) {
+        const local = at.clone();
+        if (debris.state[p.id] !== STANDING) local.applyMatrix4(this.restM.invert());
+        chunks.mark(p.id, local, radius * 2.35, true);
+        chunks.scorch(p.id, Math.min(1, 1.25 * (1 - (d - radius * 0.5) / (radius * 2))));
+      }
     }
     debris.blast(at, radius * 2.4, 7);
     this.smokes.blast(at, radius * 3.2);
@@ -1106,15 +1261,50 @@ export class Destruction implements Disposable {
     }
   }
 
+  private hitLimit(part: number): number {
+    return Math.max(1, Math.round(this.o.hitsToPop * profile(this.pieces[part]!).hits));
+  }
+
+  private weaken(part: number): void {
+    this.host.weaken(part, 0.7 * this.hits[part]! / this.hitLimit(part));
+    this.queueStep();
+  }
+
   /**
    * A hit on one chunk (a bullet: `raycast` → `part`). After `hitsToPop` hits
    * a standing chunk pops loose, along `direction` when given. Returns
    * whether it popped.
    */
-  damage(part: number, hits = 1, direction?: Vec3Like): boolean {
+  damage(part: number, hits = 1, direction?: Vec3Like, point?: Vec3Like): boolean {
     if (this.disposed || part < 0 || part >= this.pieces.length || this.debris.state[part] !== STANDING) return false;
+    if (!Number.isFinite(hits) || hits <= 0) return false;
+    if (point && !Number.isFinite(point.x + point.y + point.z)) return false;
+    if (direction && !Number.isFinite(direction.x + direction.y + direction.z)) return false;
     this.hits[part] = Math.min(255, this.hits[part]! + hits);
-    if (this.hits[part]! < this.o.hitsToPop) return false;
+    const piece = this.pieces[part]!;
+    const material = profile(piece);
+    const at = point ? new THREE.Vector3(point.x, point.y, point.z) : new THREE.Vector3(...piece.centroid);
+    const dir = direction ? new THREE.Vector3(direction.x, direction.y, direction.z).normalize() : new THREE.Vector3(...piece.faces[0]!.normal).negate();
+    if (piece.material === 'steel') this.bendSteel(piece, at, dir, 0.82, 0.083 * hits);
+    const centre = point ? this.plates.get(part)?.surface(at, dir) ?? at : at;
+    this.chunks.mark(part, centre, point ? 0.115 : 0.235);
+    // Project the same chip across a shared edge, without damaging the adjacent bond twice.
+    if (point) for (const ci of this.contactsOf[part]!) {
+      const c = this.connections[ci]!;
+      const id = c.a === part ? c.b : c.a;
+      if (id < 0 || this.debris.state[id] !== STANDING) continue;
+      const rest = this.plates.get(id)?.rest ?? this.pieces[id]!;
+      if (rest.element !== piece.element) continue;
+      const box = new THREE.Box3(new THREE.Vector3(...rest.min), new THREE.Vector3(...rest.max));
+      if (box.distanceToPoint(centre) < 0.125) this.chunks.mark(id, centre, 0.115);
+    }
+    if (this.fx.hasChips) this.fx.chips(at, 3, this.gravel.floorBelow(at.x, at.y + 0.2, at.z), dir.clone().negate());
+    if (this.hits[part]! < this.hitLimit(part)) {
+      this.weaken(part);
+      if (direction && piece.material !== 'steel') this.dent(part, new THREE.Vector3(direction.x, direction.y, direction.z).normalize(), 0.012 / material.impact);
+      this.chunks.scorch(part, 0.08);
+      return false;
+    }
     const v = new THREE.Vector3();
     if (direction) v.set(direction.x, direction.y, direction.z).normalize().multiplyScalar(this.o.popSpeed);
     this.debris.detach([part], () => v.clone());
@@ -1183,40 +1373,56 @@ export class Destruction implements Disposable {
   /** Chunks that stopped standing, settled into rubble or left it since the last look: one `reshape` over all of them. */
   private checkReshape(): void {
     const { pieces, debris } = this;
-    const box = this.reshapeBox.makeEmpty();
+    if (!this.navDirty.size) return;
+    const bounds = new THREE.Box3();
+    const regions = new Map<string, THREE.Box3>();
+    // Keep the overall bounds for existing listeners. Tiled navigation can skip the empty
+    // space between distant changes, including rubble that moved between two polls.
+    const include = (lo: THREE.Vector3, hi: THREE.Vector3): void => {
+      const key = Math.floor((lo.x + hi.x) / 8) + ',' + Math.floor((lo.z + hi.z) / 8);
+      let region = regions.get(key);
+      if (!region) regions.set(key, (region = new THREE.Box3()));
+      region.expandByPoint(lo).expandByPoint(hi);
+      bounds.expandByPoint(lo).expandByPoint(hi);
+    };
     const b = this.navBox;
     const v = new THREE.Vector3();
-    for (let p = 0; p < pieces.length; p++) {
+    const lo = new THREE.Vector3();
+    const hi = new THREE.Vector3();
+    for (const p of this.navDirty) {
       const state = debris.state[p];
       const now = state === STANDING ? NAV_STANDING : state === RUBBLE ? NAV_RUBBLE : NAV_NONE;
       const was = this.navClass[p]!;
-      if (now === was) continue;
+      if (this.bent.has(p)) {
+        const start = p * 6;
+        include(lo.fromArray(b, start), hi.fromArray(b, start + 3));
+      }
+      if (now === was && now !== NAV_RUBBLE) continue;
       const piece = pieces[p]!;
       const o = p * 6;
       if (was === NAV_STANDING) {
-        box.expandByPoint(v.set(piece.min[0], piece.min[1], piece.min[2]));
-        box.expandByPoint(v.set(piece.max[0], piece.max[1], piece.max[2]));
+        include(lo.fromArray(piece.min), hi.fromArray(piece.max));
       } else if (was === NAV_RUBBLE) {
-        box.expandByPoint(v.set(b[o]!, b[o + 1]!, b[o + 2]!));
-        box.expandByPoint(v.set(b[o + 3]!, b[o + 4]!, b[o + 5]!));
+        include(lo.fromArray(b, o), hi.fromArray(b, o + 3));
       }
       if (now === NAV_RUBBLE) {
         // Where it lies now, kept so its leaving can be told too.
         const m = debris.restToWorld(p, this.restM);
-        const lo = new THREE.Vector3(Infinity, Infinity, Infinity);
-        const hi = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+        lo.setScalar(Infinity);
+        hi.setScalar(-Infinity);
         for (const [x, y, z] of piece.vertices) {
           v.set(x, y, z).applyMatrix4(m);
           lo.min(v);
           hi.max(v);
         }
         b.set([lo.x, lo.y, lo.z, hi.x, hi.y, hi.z], o);
-        box.expandByPoint(lo);
-        box.expandByPoint(hi);
+        include(lo, hi);
       }
       this.navClass[p] = now;
     }
-    if (!box.isEmpty()) this.events.emit('reshape', { min: box.min.clone(), max: box.max.clone() });
+    this.bent.clear();
+    this.navDirty.clear();
+    if (regions.size) this.events.emit('reshape', { min: bounds.min, max: bounds.max, regions: [...regions.values()] });
   }
 
   /** The destroyed state as plain data, for a checkpoint (`DestructionSave`). */
@@ -1230,7 +1436,11 @@ export class Destruction implements Disposable {
       const s = this.chunks.sootOf(p);
       if (s > 0) soot.push([p, s]);
     }
-    return { version: 1, chunks: this.pieces.length, debris: this.debris.save(), broken, hits, soot, pending: this.detachQueue.map((g) => [...g]) };
+    const dents: Array<[number, number, number, number]> = [];
+    for (const [id, v] of this.dents) if (this.debris.state[id] === STANDING) dents.push([id, v.x, v.y, v.z]);
+    const steel: [number, number[]][] = [];
+    for (const [id, plate] of this.plates) if (this.debris.state[id] !== GONE) steel.push([id, [...plate.offsets]]);
+    return { version: 1, chunks: this.pieces.length, steel, marks: this.chunks.saveMarks(), dents, debris: this.debris.save(), broken, hits, soot, pending: this.detachQueue.map((g) => [...g]) };
   }
 
   /**
@@ -1243,6 +1453,11 @@ export class Destruction implements Disposable {
     if (save.version !== 1) throw new Error(`Destruction.restore: unknown save version ${String(save.version)}`);
     if (save.chunks !== this.pieces.length) throw new Error(`Destruction.restore: the save is of a structure of ${save.chunks} chunks, this one has ${this.pieces.length}`);
     for (let p = 0; p < this.pieces.length; p++) if (this.debris.state[p] !== STANDING) throw new Error('Destruction.restore: the structure has already been damaged; restore onto one built afresh');
+    for (const [id, offsets] of save.steel ?? []) {
+      const piece = this.pieces[id];
+      if (piece?.material === 'steel') this.setPlate(id, new SteelPlate(piece), offsets);
+    }
+    for (const [id, burn, mark] of save.marks ?? []) this.chunks.mark(id, new THREE.Vector3(mark[0], mark[1], mark[2]), mark[3], burn);
     this.debris.load(save.debris);
     const gone: number[] = [];
     for (let p = 0; p < this.pieces.length; p++) {
@@ -1257,12 +1472,25 @@ export class Destruction implements Disposable {
       gone.push(...still);
     }
     this.standingAtStart = this.pieces.length - gone.length;
-    for (const c of save.broken) if (c >= 0 && c < this.broken.length) this.broken[c] = 1;
-    this.rebar.broke(save.broken.filter((c) => c >= 0 && c < this.broken.length));
-    for (const [p, n] of save.hits) if (this.debris.state[p] === STANDING) this.hits[p] = Math.min(255, n);
+    const broken = save.broken.filter((c) => c >= 0 && c < this.broken.length);
+    for (const c of broken) this.broken[c] = 1;
+    this.rebar.broke(broken);
+    if (broken.length) {
+      this.host.sever(broken);
+      this.queueStep();
+    }
+    for (const [p, n] of save.hits) {
+      if (this.debris.state[p] !== STANDING || n <= 0) continue;
+      this.hits[p] = Math.min(255, n);
+      this.weaken(p);
+    }
+    for (const [id, x, y, z] of save.dents ?? []) {
+      if (this.debris.state[id] === STANDING) this.dent(id, new THREE.Vector3(x, y, z), 1);
+    }
     for (const [p, s] of save.soot) this.chunks.scorch(p, s);
     this.smokes.markDirty();
     this.strainRemove(gone);
+    this.checkReshape();
   }
 
   /** How thick this structure's smoke or gas is at `point` (0-1). `Destruction.densityAt` asks every structure. */
@@ -1370,6 +1598,13 @@ export class Destruction implements Disposable {
   fixedStep(dt: number): void {
     if (this.disposed) return;
     const { debris, hinges, fx } = this;
+    this.sampleContacts(dt);
+    for (const [id, impulse] of this.impacts) {
+      const piece = this.pieces[id]!;
+      const drive = Math.min(0.31, impulse.length() / Math.max(1, piece.mass) * 0.045);
+      this.bendSteel(piece, new THREE.Vector3(...piece.centroid), impulse.normalize(), 0.95, drive);
+    }
+    this.impacts.clear();
     this.tick++;
     const loadTick = this.tick % this.o.loadTicks === 0;
     // First, while the last step's colliders are all still where it left them, and before the debris
@@ -1393,6 +1628,8 @@ export class Destruction implements Disposable {
     const pull = hinges.fixedUpdate(dt, this.o.gravity);
     this.syncRopes();
     if (loadTick) this.syncLoads(pull);
+    if (this.tick % 30 === 0 && debris.bodyCount > debris.sleepingCount) this.smokes.markDirty();
+    this.smokes.advance(dt);
     if (this.tick % RESHAPE_TICKS === 0) this.checkReshape();
 
     // Something hanging off its last hinges groans now and then; a hung body clangs when it hits.
@@ -1488,9 +1725,7 @@ export class Destruction implements Disposable {
     if (sharedFx.get(this.entities)?.holders[0] === this) this.fx.update(dt, this.listener);
     this.clock += dt;
     this.gravel.update(dt, this.clock);
-    // Loose debris moves through clouds: let them re-check their space every so often.
-    if (this.tick % 30 === 0 && debris.bodyCount - debris.sleepingCount > 0) this.smokes.markDirty();
-    this.smokes.update(dt);
+    this.smokes.draw();
     debris.guard();
     chunks.beginFrame(); // last frame's poses become the velocity pass's previous ones
     debris.writeMatrices((p, m, alone) => chunks.setMatrix(p, m, alone));
@@ -1549,6 +1784,7 @@ export class Destruction implements Disposable {
       bodies: debris.bodyCount,
       sleeping: debris.sleepingCount,
       debris: { ...debris.counters },
+      effects: { chipBursts: this.fx.chipBursts, dustVolumes: this.fx.volume?.count ?? 0, marks: this.chunks.markCount, bentCells: this.plates.size },
       flings: [...debris.flings],
       sinks: [...debris.sinks],
       hinges: { live: hinges.liveHinges, links: hinges.linkCount, ...hinges.counters },
@@ -1621,8 +1857,7 @@ export class Destruction implements Disposable {
     this.object.removeFromParent();
     this.object.clear();
     try {
-      // Put the world's solver back, unless something else changed it meanwhile.
-      if (this.previousIterations < this.o.solverIterations && this.physics.solverIterations === this.o.solverIterations) this.physics.solverIterations = this.previousIterations;
+      this.releaseIterations();
     } catch {
       // The physics world was disposed first.
     }
